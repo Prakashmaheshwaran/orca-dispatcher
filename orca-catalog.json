@@ -14,6 +14,45 @@
       "description": "Dispatch tasks to Orca projects and bots from a native panel \u2014 paste screenshots, cycle targets with Ctrl+E, model/reasoning picking, floating-window chats.",
       "releases": [
         {
+          "version": "0.11.1",
+          "commit": "8f2d2fb64740d1cd735ffa9b4ce3c157b0523d48",
+          "contentHash": "6c4a32d6298aa528bccc1181d9424d936cbbced79bc33aba9652deaccab84021",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Dispatcher",
+          "license": "MIT",
+          "repository": "https://github.com/Prakashmaheshwaran/orca-dispatcher",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Dispatcher"
+            },
+            {
+              "kind": "commands",
+              "name": "Orca Dispatch: next target"
+            },
+            {
+              "kind": "commands",
+              "name": "Orca Dispatch: previous target"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Ctrl+E",
+              "detail": "dispatch.cycleNext"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Ctrl+Shift+E",
+              "detail": "dispatch.cyclePrev"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "secrets:own"
+          ]
+        },
+        {
           "version": "0.11.0",
           "commit": "d47d69d84387600da5b27cb545d0a3ac185678f3",
           "contentHash": "2ce4f082b072abee79f95e4b6a70d4d2de1216b0b5d407b768a06e947a09d7f9",
