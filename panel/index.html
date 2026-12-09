@@ -165,7 +165,7 @@
     </details>
 
     <details id="classifierDetails">
-      <summary>Classifier (Jev) <span class="muted xs" id="routerSummary">…</span></summary>
+      <summary>Classifier &amp; cleanup <span class="muted xs" id="routerSummary">…</span></summary>
       <div class="colGap">
         <div>
           <label class="fieldLabel" for="routerProviderSel">Provider</label>
@@ -176,6 +176,7 @@
             <option value="ollama">Ollama (local)</option>
             <option value="off">Off</option>
           </select>
+          <div class="muted xs" style="margin-top:4px">Jev (TypeSafe) = fast routing only, no text generation. OpenAI / OpenRouter / Ollama = LLM routing <b>plus</b> generative prompt cleanup. Open this dropdown to switch — the Model, API key and Base URL fields below then apply to that LLM.</div>
         </div>
         <div>
           <label class="fieldLabel" for="routerKeyInput">API key</label>
@@ -185,11 +186,34 @@
         <div>
           <label class="fieldLabel" for="routerModelInput">Model</label>
           <input id="routerModelInput" type="text" placeholder="jev-1.14.0" />
-          <div class="muted xs" style="margin-top:4px">OpenAI/OpenRouter/Ollama models also clean the prompt (remove addressing words); Jev routing uses rule-based cleanup.</div>
+          <div class="muted xs" style="margin-top:4px">For Jev leave as jev-1.14.0. For an LLM use e.g. gpt-4o-mini — it then also cleans the prompt generatively.</div>
         </div>
         <div>
           <label class="fieldLabel" for="routerBaseInput">Base URL (optional override)</label>
-          <input id="routerBaseInput" type="text" placeholder="Provider default" />
+          <input id="routerBaseInput" type="text" placeholder="Provider default — leave empty" />
+        </div>
+        <div>
+          <label class="fieldLabel" for="cleanupProviderSel">Prompt cleanup LLM (optional, works with Jev routing)</label>
+          <select id="cleanupProviderSel">
+            <option value="off">Off (rule-based cleanup only)</option>
+            <option value="openai">OpenAI</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="ollama">Ollama (local)</option>
+          </select>
+          <div class="muted xs" style="margin-top:4px">Keep Jev above for routing and set this LLM only to remove addressing words (“say hello to …” → “hello”). Jev itself cannot generate text. Leave Off to keep rule-based cleanup.</div>
+        </div>
+        <div>
+          <label class="fieldLabel" for="cleanupKeyInput">Cleanup API key</label>
+          <input id="cleanupKeyInput" type="password" autocomplete="off" placeholder="Leave blank to keep the saved cleanup key" />
+          <div class="muted xs" id="cleanupKeyState" style="margin-top:4px"></div>
+        </div>
+        <div>
+          <label class="fieldLabel" for="cleanupModelInput">Cleanup model</label>
+          <input id="cleanupModelInput" type="text" placeholder="gpt-4o-mini" />
+        </div>
+        <div>
+          <label class="fieldLabel" for="cleanupBaseInput">Cleanup Base URL (optional override)</label>
+          <input id="cleanupBaseInput" type="text" placeholder="Provider default — leave empty" />
         </div>
         <div class="rowFlex">
           <div>
@@ -205,6 +229,7 @@
           <button type="button" class="btnSec" id="routerSaveBtn">Save</button>
           <button type="button" class="ghostBtn" id="routerTestBtn">Test routing</button>
           <button type="button" class="ghostBtn" id="routerClearKeyBtn" hidden>Clear saved key</button>
+          <button type="button" class="ghostBtn" id="cleanupClearKeyBtn" hidden>Clear cleanup key</button>
         </div>
         <div class="muted xs" id="routerStatus"></div>
       </div>
@@ -665,6 +690,33 @@
         routeTimer = setTimeout(() => { void classifyRoute() }, 300)
       }
 
+      const PROVIDER_HINTS = {
+        jev: { model: 'jev-1.14.0', base: 'Provider default — leave empty' },
+        openai: { model: 'gpt-4o-mini', base: 'Provider default — leave empty' },
+        openrouter: { model: 'e.g. openai/gpt-4o-mini', base: 'Provider default — leave empty' },
+        ollama: { model: 'e.g. llama3.1', base: 'Provider default — leave empty' },
+        off: { model: '', base: 'Provider default — leave empty' }
+      }
+      const PROVIDER_BASES = { jev: 'https://api.typesafe.ai', openai: 'https://api.openai.com/v1', openrouter: 'https://openrouter.ai/api/v1', ollama: 'http://127.0.0.1:11434/v1' }
+      function syncProviderHints(clearStale) {
+        const rp = $('routerProviderSel').value
+        const rh = PROVIDER_HINTS[rp] || PROVIDER_HINTS.jev
+        $('routerModelInput').placeholder = rh.model
+        $('routerBaseInput').placeholder = rh.base
+        if (clearStale) {
+          if (rp !== 'jev' && $('routerModelInput').value.trim() === 'jev-1.14.0') $('routerModelInput').value = ''
+          const bv = $('routerBaseInput').value.trim().replace(/\/+$/, '')
+          if (bv && bv !== (PROVIDER_BASES[rp] || '') && Object.values(PROVIDER_BASES).includes(bv)) $('routerBaseInput').value = ''
+        }
+        const cp = $('cleanupProviderSel').value
+        const ch = PROVIDER_HINTS[cp] || PROVIDER_HINTS.off
+        $('cleanupModelInput').placeholder = cp === 'off' ? 'gpt-4o-mini' : ch.model
+        $('cleanupBaseInput').placeholder = ch.base
+        if (clearStale) {
+          const cv = $('cleanupBaseInput').value.trim().replace(/\/+$/, '')
+          if (cv && cv !== (PROVIDER_BASES[cp] || '') && Object.values(PROVIDER_BASES).includes(cv)) $('cleanupBaseInput').value = ''
+        }
+      }
       async function loadRouterConfig() {
         try {
           const cfg = await orca.plugin.request('router.config.get')
@@ -678,7 +730,17 @@
             ? 'Key saved (' + (cfg.keySource || 'plugin') + ')'
             : 'No key — classifier unavailable until saved here or set in environment'
           $('routerClearKeyBtn').hidden = !(cfg.hasKey && cfg.keySource === 'saved in plugin')
-          $('routerSummary').textContent = cfg.provider === 'off' ? 'Off' : cfg.provider + ' · ' + (cfg.model || 'no model') + (cfg.hasKey ? '' : ' · no key')
+          $('cleanupProviderSel').value = cfg.cleanupProvider || 'off'
+          $('cleanupModelInput').value = cfg.cleanupModel || ''
+          $('cleanupBaseInput').value = cfg.cleanupBaseUrl || ''
+          $('cleanupKeyState').textContent = cfg.cleanupProvider && cfg.cleanupProvider !== 'off'
+            ? (cfg.cleanupHasKey ? 'Cleanup key saved (' + (cfg.cleanupKeySource || 'plugin') + ')' : 'No cleanup key — set one here or in environment (OPENAI_API_KEY / OPENROUTER_API_KEY)')
+            : 'Off — rule-based cleanup only'
+          $('cleanupClearKeyBtn').hidden = !(cfg.cleanupHasKey && cfg.cleanupKeySource === 'saved in plugin')
+          syncProviderHints(false)
+          let summary = cfg.provider === 'off' ? 'Off' : cfg.provider + ' · ' + (cfg.model || 'no model') + (cfg.hasKey ? '' : ' · no key')
+          if (cfg.cleanupProvider && cfg.cleanupProvider !== 'off') summary += ' · cleanup: ' + cfg.cleanupProvider + '/' + (cfg.cleanupModel || 'no model')
+          $('routerSummary').textContent = summary
         } catch {}
       }
       async function saveRouterConfig(extra) {
@@ -687,13 +749,19 @@
           model: $('routerModelInput').value.trim(),
           baseUrl: $('routerBaseInput').value.trim(),
           threshold: parseFloat($('routerThresholdInput').value),
-          timeoutSec: parseFloat($('routerTimeoutInput').value)
+          timeoutSec: parseFloat($('routerTimeoutInput').value),
+          cleanupProvider: $('cleanupProviderSel').value,
+          cleanupModel: $('cleanupModelInput').value.trim(),
+          cleanupBaseUrl: $('cleanupBaseInput').value.trim()
         }
         const keyVal = $('routerKeyInput').value.trim()
         if (keyVal) input.apiKey = keyVal
+        const cleanupKeyVal = $('cleanupKeyInput').value.trim()
+        if (cleanupKeyVal) input.cleanupApiKey = cleanupKeyVal
         if (extra) Object.assign(input, extra)
         const cfg = await orca.plugin.request('router.config.set', input)
         $('routerKeyInput').value = ''
+        $('cleanupKeyInput').value = ''
         clearRoute()
         await loadRouterConfig()
         return cfg
@@ -702,8 +770,9 @@
         const status = $('routerStatus')
         status.textContent = 'Testing…'
         try {
-          const data = await orca.plugin.request('route.classify', { text: 'log my lunch please', hasAttachments: false })
-          if (data && data.targetValue) status.textContent = 'Works — routes to ' + data.label + ' (' + Math.round((data.confidence || 0) * 100) + '%)'
+          const testText = 'ask Pocket Log to log my lunch please'
+          const data = await orca.plugin.request('route.classify', { text: testText, hasAttachments: false })
+          if (data && data.targetValue) status.textContent = 'Works — routes to ' + data.label + ' (' + Math.round((data.confidence || 0) * 100) + '%)' + (data.cleanedPrompt && data.cleanedPrompt !== testText ? ' · cleaned: "' + data.cleanedPrompt + '"' : '')
           else if (data && data.suggestedValue) status.textContent = 'Reachable — suggestion ' + data.label + ' is below threshold'
           else status.textContent = 'Unavailable' + (data && data.detail ? ': ' + data.detail : data && data.reason ? ': ' + data.reason : '')
         } catch (e) {
@@ -843,6 +912,14 @@
           try { await saveRouterConfig({ apiKey: null }); status.textContent = 'Saved key cleared' }
           catch (e) { status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e)) }
         })
+        $('cleanupClearKeyBtn').addEventListener('click', async () => {
+          const status = $('routerStatus')
+          status.textContent = 'Clearing cleanup key…'
+          try { await saveRouterConfig({ cleanupApiKey: null }); status.textContent = 'Cleanup key cleared' }
+          catch (e) { status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e)) }
+        })
+        $('routerProviderSel').addEventListener('change', () => syncProviderHints(true))
+        $('cleanupProviderSel').addEventListener('change', () => syncProviderHints(true))
         $('modeManualBtn').addEventListener('click', () => setRouteMode('manual'))
         $('modeAutoBtn').addEventListener('click', () => setRouteMode('auto'))
         $('dispatchBtn').addEventListener('click', () => { void dispatch() })

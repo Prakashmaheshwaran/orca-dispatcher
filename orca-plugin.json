@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "dispatcher",
   "name": "Dispatcher",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Dispatch tasks to Orca projects and bots from a native panel — fully standalone, no server required.",
   "license": "MIT",
   "engines": {
@@ -38,7 +38,7 @@
       {
         "key": "routerProvider",
         "title": "Classifier provider",
-        "description": "Who routes your tasks. The API key is set separately in the panel's Classifier section (stored encrypted).",
+        "description": "Who routes your tasks: Jev (routing only) or an LLM provider (routing + generative prompt cleanup). The API key is set separately in the panel's Classifier section (stored encrypted).",
         "type": "string",
         "default": "jev",
         "enum": ["jev", "openai", "openrouter", "ollama", "off"],
@@ -72,6 +72,27 @@
         "default": 2.5,
         "minimum": 0.5,
         "maximum": 10
+      },
+      {
+        "key": "cleanupProvider",
+        "title": "Prompt cleanup LLM",
+        "description": "Optional second LLM that only removes addressing words from the prompt, so Jev can route while an LLM cleans. Leave Off for rule-based cleanup. Its API key is set in the panel (stored encrypted).",
+        "type": "string",
+        "default": "off",
+        "enum": ["off", "openai", "openrouter", "ollama"],
+        "enumLabels": ["Off (rules only)", "OpenAI", "OpenRouter", "Ollama (local)"]
+      },
+      {
+        "key": "cleanupModel",
+        "title": "Prompt cleanup model",
+        "type": "string",
+        "placeholder": "gpt-4o-mini"
+      },
+      {
+        "key": "cleanupBaseUrl",
+        "title": "Prompt cleanup base URL (optional)",
+        "type": "string",
+        "placeholder": "Leave empty for the provider default"
       }
     ],
     "keybindings": [

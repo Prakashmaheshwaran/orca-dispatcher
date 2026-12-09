@@ -64,11 +64,11 @@ declare module 'orca' {
     'dispatch.send': { input: DispatchInput; output: { job: DispatchJob } }
     'workspace.open': { input: { worktreeId: string }; output: { ok: boolean } }
     'router.config.get': {
-      output: { provider: string; model: string; baseUrl: string; threshold: number; timeoutSec: number; hasKey: boolean; keySource: string | null }
+      output: { provider: string; model: string; baseUrl: string; threshold: number; timeoutSec: number; hasKey: boolean; keySource: string | null; cleanupProvider: string; cleanupModel: string; cleanupBaseUrl: string; cleanupHasKey: boolean; cleanupKeySource: string | null }
     }
     'router.config.set': {
-      input: { provider?: string; model?: string; baseUrl?: string; threshold?: number; timeoutSec?: number; apiKey?: string | null }
-      output: { provider: string; model: string; baseUrl: string; threshold: number; timeoutSec: number; hasKey: boolean; keySource: string | null }
+      input: { provider?: string; model?: string; baseUrl?: string; threshold?: number; timeoutSec?: number; apiKey?: string | null; cleanupProvider?: string; cleanupModel?: string; cleanupBaseUrl?: string; cleanupApiKey?: string | null }
+      output: { provider: string; model: string; baseUrl: string; threshold: number; timeoutSec: number; hasKey: boolean; keySource: string | null; cleanupProvider: string; cleanupModel: string; cleanupBaseUrl: string; cleanupHasKey: boolean; cleanupKeySource: string | null }
     }
     'route.classify': {
       input: { text: string; hasAttachments?: boolean }
