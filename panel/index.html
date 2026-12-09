@@ -110,6 +110,12 @@
       .countBadge { font-size: 11px; background: color-mix(in srgb, currentColor 12%, transparent); border-radius: 999px; padding: 2px 9px; }
       .jobRow { display: flex; gap: 10px; width: 100%; text-align: left; padding: 8px 6px; border-radius: 10px; align-items: flex-start; }
       .jobRow:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+      .jobRow.latest { background: color-mix(in srgb, currentColor 8%, transparent); }
+      .latestBadge { font-size: 10px; font-weight: 700; background: #2f7d3a; color: #fff; border-radius: 999px; padding: 1px 7px; margin-left: 8px; vertical-align: middle; }
+      .jobsFilter { margin: 2px 0 8px; }
+      .jobKindSeg { display: flex; gap: 4px; margin-top: 6px; }
+      .jobKindSeg .segBtn { padding: 4px 10px; font-size: 12px; }
+      .showMoreBtn { width: 100%; margin-top: 6px; }
       .jobTitle { font-size: 13px; word-break: break-all; }
       .jobMeta { font-size: 11.5px; margin-top: 2px; color: color-mix(in srgb, currentColor 55%, transparent); }
       .foot { margin-top: 14px; }
@@ -244,6 +250,15 @@
     <button class="dispatchBtn" id="dispatchBtn" disabled>Dispatch</button>
 
     <div class="jobsHead"><h2>DISPATCHED</h2><span class="countBadge" id="jobCount">0</span></div>
+    <div class="jobsFilter">
+      <input id="jobFilter" type="search" placeholder="Filter dispatched… (name, bot, project, prompt)" />
+      <div class="jobKindSeg" id="jobKindSeg">
+        <button type="button" class="segBtn active" data-kind="all">All</button>
+        <button type="button" class="segBtn" data-kind="bot">Bots</button>
+        <button type="button" class="segBtn" data-kind="project">Projects</button>
+        <button type="button" class="segBtn" data-kind="floating">Floating</button>
+      </div>
+    </div>
     <div id="jobsList"></div>
     <div class="foot muted xs">Bot replies land in the bot's Home chat; press a dispatched item to open it.</div>
 
@@ -257,6 +272,7 @@
       let routeMode = 'manual'
       let agentId = '', modelId = '', effort = 'default'
       let attachments = [], busy = false
+      let jobKindFilter = 'all', jobLimit = 15
 
       function initials(name) {
         return String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?'
@@ -543,10 +559,27 @@
         if (j.error) parts.push(j.error.slice(0, 40))
         return parts.join(' · ')
       }
+      function jobKindOf(j) {
+        return j.mode === 'bot' ? 'bot' : j.mode === 'floating' ? 'floating' : 'project'
+      }
+      function filteredJobs() {
+        const q = String(($('jobFilter') && $('jobFilter').value) || '').trim().toLowerCase()
+        const sorted = [...jobs].sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+        return {
+          q,
+          items: sorted.filter((j) => {
+            if (jobKindFilter !== 'all' && jobKindOf(j) !== jobKindFilter) return false
+            if (!q) return true
+            const hay = [j.name, j.prompt, j.projectName, j.botName, j.agent, j.modelLabel, j.status, jobKindOf(j), j.mode].join(' ').toLowerCase()
+            return hay.includes(q)
+          })
+        }
+      }
       function renderJobs() {
         const list = $('jobsList')
         list.replaceChildren()
-        $('jobCount').textContent = String(jobs.length)
+        const { q, items } = filteredJobs()
+        $('jobCount').textContent = items.length === jobs.length ? String(jobs.length) : items.length + '/' + jobs.length
         if (!jobs.length) {
           const d = document.createElement('div')
           d.className = 'muted xs'
@@ -554,10 +587,19 @@
           list.appendChild(d)
           return
         }
-        jobs.slice(0, 10).forEach((j) => {
+        if (!items.length) {
+          const d = document.createElement('div')
+          d.className = 'muted xs'
+          d.textContent = 'No dispatched items match this filter.'
+          list.appendChild(d)
+          return
+        }
+        const isUnfiltered = jobKindFilter === 'all' && !q
+        const visible = items.slice(0, jobLimit)
+        visible.forEach((j, idx) => {
           const row = document.createElement('button')
-          row.className = 'jobRow'
-          const kind = j.mode === 'bot' ? 'bot' : j.mode === 'floating' ? 'floating' : 'project'
+          row.className = 'jobRow' + (idx === 0 && isUnfiltered ? ' latest' : '')
+          const kind = jobKindOf(j)
           let ref = null
           if (kind === 'bot') ref = bots.find((b) => b.id === j.botId) || { name: j.botName || 'bot', avatarCode: null }
           else if (kind === 'project') ref = projects.find((p) => p.id === j.projectId) || { displayName: j.projectName || '', icon: null }
@@ -568,6 +610,12 @@
           const title = document.createElement('div')
           title.className = 'jobTitle'
           title.textContent = j.name
+          if (idx === 0 && isUnfiltered) {
+            const badge = document.createElement('span')
+            badge.className = 'latestBadge'
+            badge.textContent = 'Latest'
+            title.appendChild(badge)
+          }
           const meta = document.createElement('div')
           meta.className = 'jobMeta'
           meta.textContent = jobMeta(j)
@@ -580,6 +628,14 @@
           }
           list.appendChild(row)
         })
+        if (items.length > visible.length) {
+          const more = document.createElement('button')
+          more.type = 'button'
+          more.className = 'ghostBtn showMoreBtn'
+          more.textContent = 'Show more (' + (items.length - visible.length) + ' more)'
+          more.addEventListener('click', () => { jobLimit += 15; renderJobs() })
+          list.appendChild(more)
+        }
       }
       async function refreshJobs() {
         try {
@@ -869,6 +925,15 @@
         })
         $('browsePop').addEventListener('click', (e) => e.stopPropagation())
         document.addEventListener('click', () => closeBrowse())
+        $('jobFilter').addEventListener('input', () => { jobLimit = 15; renderJobs() })
+        $('jobKindSeg').addEventListener('click', (e) => {
+          const btn = e.target.closest('[data-kind]')
+          if (!btn) return
+          jobKindFilter = btn.dataset.kind
+          jobLimit = 15
+          document.querySelectorAll('#jobKindSeg [data-kind]').forEach((b) => b.classList.toggle('active', b === btn))
+          renderJobs()
+        })
         $('targetFilter').addEventListener('input', renderBrowse)
         $('targetFilter').addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeBrowse(); $('targetBtn').focus() } })
         $('agentSelect').addEventListener('change', (e) => {
