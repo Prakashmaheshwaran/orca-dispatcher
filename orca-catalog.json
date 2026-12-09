@@ -1,0 +1,56 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-catalog.v2.schema.json",
+  "catalogVersion": 2,
+  "name": "Prakashmaheshwaran Plugins",
+  "owner": "prakashmaheshwaran",
+  "plugins": [
+    {
+      "id": "prakashmaheshwaran.orca-dispatch-panel",
+      "source": {
+        "kind": "git",
+        "url": "https://github.com/Prakashmaheshwaran/orca-dispatcher.git",
+        "ref": "main"
+      },
+      "description": "Dispatch tasks to Orca projects and bots from a native panel — paste screenshots, cycle targets with Ctrl+E, model/reasoning picking, floating-window chats.",
+      "releases": [
+        {
+          "version": "0.1.0",
+          "commit": "11083e0cabb123946ee818f32275cc8cbe727b32",
+          "contentHash": "2fed99121de7c0757c81f0a17ea4f7a65d0d9b2e1cb6d7384b71e4dd63fe6b69",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Dispatcher",
+          "license": "MIT",
+          "repository": "https://github.com/Prakashmaheshwaran/orca-dispatcher",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Dispatcher"
+            },
+            {
+              "kind": "commands",
+              "name": "Orca Dispatch: next target"
+            },
+            {
+              "kind": "commands",
+              "name": "Orca Dispatch: previous target"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Ctrl+E",
+              "detail": "dispatch.cycleNext"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Ctrl+Shift+E",
+              "detail": "dispatch.cyclePrev"
+            }
+          ],
+          "capabilities": [
+            "storage:own"
+          ]
+        }
+      ]
+    }
+  ]
+}
