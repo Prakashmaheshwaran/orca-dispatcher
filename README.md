@@ -17,23 +17,16 @@
 
 ## Screenshots
 
-<table>
-  <tr>
-    <td><img src="assets/listing/screenshot-panel.png" alt="Dispatcher panel in Orca" /></td>
-    <td><img src="assets/listing/screenshot-web.png" alt="Dispatcher in the browser" /></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Native panel inside Orca — targets with logos, paste-to-attach</sub></td>
-    <td align="center"><sub>Same backend in the browser — project picker with icons</sub></td>
-  </tr>
-</table>
+<p align="center"><img src="assets/listing/screenshot-panel.png" width="460" alt="Dispatcher panel in Orca" /></p>
+<p align="center"><sub>Native panel inside Orca — targets with logos, paste-to-attach, one-click dispatch history</sub></p>
 
 ## What it does
 
 - **Three kinds of targets, one box.** Projects (fresh worktree + agent chat), bots (normal message in the bot's Home chat), and the floating window (general chat, no project).
-- **Image attachments.** Paste (`⌘V`) or drag screenshots onto the composer in the browser UI; they're saved locally and handed to the agent with the prompt.
-- **Cycle targets fast.** `Ctrl+E` rotates projects → bots → floating and back, everywhere; `‹`/`›` buttons do the same in the panel.
-- **Model &amp; reasoning picking** with a searchable model list — plugins ships with the author's local dispatch server (see below).
+- **Image attachments.** Paste (`⌘V`) or drag screenshots onto the composer; they're saved locally and handed to the agent with the prompt.
+- **Cycle targets fast.** `Ctrl+E` rotates projects → bots → floating and back, globally in Orca; `‹`/`›` buttons do the same in the panel.
+- **Model &amp; reasoning picking** with a searchable model list — no separate server to run.
+- **Optional classifier routing (Jev):** type naturally and a chip suggests the target with confidence; dispatch follows it, manual cycling always overrides (see below).
 - **Dispatch history** with one-click open for worktree jobs.
 
 | Target | What happens |
@@ -44,93 +37,81 @@
 
 ## Install
 
-Dispatcher has two parts: this plugin (the panel) and a small local
-dispatch server (all dispatch logic lives there). Both are in this repo.
+Dispatcher is **standalone** — the plugin worker does all the work locally
+by running the Orca CLI. No server to host, nothing else to run.
 
-### 1. Start the backend server
-
-```sh
-git clone https://github.com/Prakashmaheshwaran/orca-dispatcher.git
-cd orca-dispatcher
-python3 server/server.py   # serves http://127.0.0.1:4789
-```
-
-For always-on use, run it under launchd as `local.orca-dispatch.server`
-(KeepAlive + start-at-login) — see the author's setup notes in
-`server/server.py`'s README section below.
-
-### 2. Install the plugin in Orca
+Requires Orca **1.4.291+** and the Orca CLI available (the worker uses
+`$ORCA_CLI_COMMAND`, else the app's bundled CLI on macOS, else `orca` on
+your PATH).
 
 - **From the community catalog:** Settings → Plugins → search “Dispatcher”
   (publisher `Prakashmaheshwaran`), or
 - **From this repo directly:** Settings → Plugins → Add → From a Git URL:
 
   ```
-  https://github.com/Prakashmaheshwaran/orca-dispatcher#v0.3.0
+  https://github.com/Prakashmaheshwaran/orca-dispatcher#v0.5.0
   ```
 
 Orca will show the access it asks for before enabling: a trusted worker
-whose only job is calling the local server on `127.0.0.1:4789`, its own
-storage for your saved selections, global `Ctrl+E` / `Ctrl+Shift+E`
-target-cycling commands, and the panel itself.
+that runs the Orca CLI with your account (to create worktrees and launch
+agents), its own storage for your saved selections and dispatch history,
+global `Ctrl+E` / `Ctrl+Shift+E` target-cycling commands, and the panel
+itself.
 
 ## Usage
 
 | Surface | Dispatch | New line | Cycle targets |
 |---|---|---|---|
-| Browser UI | `⏎` | `⇧⏎` | `⌘E` / `Ctrl+E`, `⇧` reverses |
-| Orca panel | button or `⌘⏎` in the box | `⏎` | `‹`/`›` buttons, or global `Ctrl+E` |
+| Orca panel | `⏎` in the box, or the Dispatch button | `⇧⏎` | `‹`/`›` buttons, or global `Ctrl+E` (`⇧` reverses) |
 
 - Bot dispatches prefer a normal Home-chat message (inline replies); until
   a bot's Home session is learned, they fall back to a Home handoff and
-  learn from its reply. Learned mappings live in `bot-homes.json`.
-- With a model picked, dispatch is two steps server-side (Orca refuses
-  `--model` for OpenCode on new-worktree creation); the job card notes
-  what was actually applied.
-
-## Backend server
-
-`server/server.py` (stdlib-only Python) owns everything: project/bot
-catalogs from the Orca CLI, model lists, the two-step model launch,
-seeded-shell cleanup, bot dispatcher identity, and image attachments
-(saved under `server/attachments/`, referenced in the prompt).
-
-```sh
-python3 server/server.py
-# optional: ORCA_DISPATCH_PORT / ORCA_DISPATCH_HOST / ORCA_DISPATCH_FROM
-```
-
-## Privacy &amp; safety
-
-- Localhost only: the panel and browser UI talk to `127.0.0.1:4789` on your
-  own machine. No analytics, no tracking, no external calls from plugin code
-  beyond that server (the browser page loads project avatars from GitHub, as
-  Orca itself does).
-- The plugin worker is a thin proxy — read `src/worker.ts` yourself; it only
-  forwards requests to the local server.
-- Attachments you paste are stored under `server/attachments/` on your
-  machine and referenced by path in the agent prompt.
+  learn from its reply. Learned mappings live in plugin storage.
+- With a model picked, dispatch is two steps (Orca refuses `--model` for
+  OpenCode on new-worktree creation); the job row notes what was applied.
+- Attachments are saved under your system's temp directory
+  (`orca-dispatch-attachments/`) and referenced by path in the prompt.
 
 ## Classifier routing (optional, Jev)
 
-With a TypeSafe API key configured, typing a task suggests its target —
-project, bot, or floating window — in a chip above the composer, and
-dispatch follows the chip (manual cycling/picking always overrides and
-teaches it via logged corrections in `route-examples.json`).
+With a TypeSafe API key configured in Orca's environment, typing a task
+suggests its target — project, bot, or floating window — in a chip above
+the composer, and dispatch follows the chip. Manual cycling/picking always
+overrides and teaches it via logged corrections.
 
 ```sh
+# macOS: persist for GUI apps, then restart Orca
 launchctl setenv TYPESAFE_API_KEY <your-key>
-launchctl kickstart -k gui/$(id -u)/local.orca-dispatch.server
 ```
 
-Config (server env, all optional): `ORCA_ROUTER_PROVIDER`
+Config (environment variables, all optional): `ORCA_ROUTER_PROVIDER`
 (`jev`|`openai`|`openrouter`|`ollama`|`off`, default `jev`),
 `ORCA_ROUTER_MODEL` (default `jev-1.14.0`), `ORCA_ROUTER_BASE_URL`,
 `ORCA_ROUTER_MIN_CONFIDENCE` (default `0.6`),
 `ORCA_ROUTER_TIMEOUT_SEC` (default `2.5`). Without a key the router
-reports unavailable and both UIs fall back to manual selection silently.
+reports unavailable and the panel falls back to manual selection silently.
 Your task text is sent to the provider for classification; set
 `ORCA_ROUTER_PROVIDER=off` to disable.
+
+## How it works
+
+- `panel/index.html` — the real-HTML panel: searchable target/model
+  pickers with logos, paste/drag images, Enter-to-dispatch, job history.
+- `src/worker.ts` — trusted worker that runs the Orca CLI locally
+  (project/bot catalogs, worktree creation, agent launches, bot Home
+  routing, image saving) and calls the classifier when configured.
+  Read it yourself — it's the whole backend, no network calls beyond
+  Orca's own services and your optional classifier provider.
+
+## Privacy &amp; safety
+
+- Everything runs on your machine, inside Orca. No analytics, no tracking,
+  no external calls from plugin code beyond the optional classifier
+  provider above (off by default without a key).
+- The worker shells out to the `orca` CLI with your account — Orca shows
+  exactly this access before you enable the plugin.
+- Attachments you paste are saved to a temp folder on your machine and
+  referenced by path in the agent prompt.
 
 ## Develop
 

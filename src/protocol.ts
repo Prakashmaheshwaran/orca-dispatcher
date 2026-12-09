@@ -14,6 +14,8 @@ export type BotT = {
   name: string
   agent: string | null
   paused: boolean
+  specialty?: string
+  chats?: number | null
   icon: string | null
   avatarCode: string | null
 }
@@ -29,6 +31,8 @@ export type DispatchJob = {
   name: string
   mode: string
   status: string
+  projectId?: string | null
+  botId?: string | null
   projectName: string | null
   botName: string | null
   agent: string | null

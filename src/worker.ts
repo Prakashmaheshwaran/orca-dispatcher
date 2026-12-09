@@ -1,28 +1,912 @@
-// The plugin's own worker: a thin proxy to the local Orca Dispatch server.
-// All dispatch logic (model two-step launch, bot dispatcher identity, Home
-// Chat routing) lives in ~/orca-dispatch/server.py; this worker only relays.
+// Dispatcher worker: all dispatch logic, running locally inside Orca.
+// No external server: shells out to the Orca CLI (the same commands the old
+// standalone Python server used) and calls Jev / OpenAI-compatible
+// classifiers over HTTPS when configured. State lives in plugin storage.
+import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { AgentT, BotT, DispatchInput, DispatchJob, ModelT, ProjectT } from './protocol'
 
-const BASE = 'http://127.0.0.1:4789'
-const hint =
-  'Dispatch server unreachable at 127.0.0.1:4789 — start it with: ' +
-  'launchctl kickstart -k gui/$(id -u)/local.orca-dispatch.server'
+type AnyRec = Record<string, any>
 
-async function api(path: string, init?: { method?: string; body?: unknown }): Promise<Record<string, any>> {
-  let res: Response
-  try {
-    res = await fetch(
-      BASE + path,
-      init?.method
-        ? { method: init.method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(init.body ?? {}) }
-        : undefined
-    )
-  } catch {
-    throw new Error(hint)
+const ROUTER_PROVIDER = () => (process.env.ORCA_ROUTER_PROVIDER || 'jev').trim().toLowerCase()
+const ROUTER_MODEL = () => (process.env.ORCA_ROUTER_MODEL || 'jev-1.14.0').trim()
+const ROUTER_BASE_URL = () => (process.env.ORCA_ROUTER_BASE_URL || '').trim().replace(/\/+$/, '')
+const ROUTER_TIMEOUT_MS = () => {
+  const n = parseFloat(process.env.ORCA_ROUTER_TIMEOUT_SEC || '2.5')
+  return (Number.isFinite(n) ? n : 2.5) * 1000
+}
+const ROUTER_THRESHOLD = () => {
+  const n = parseFloat(process.env.ORCA_ROUTER_MIN_CONFIDENCE || '0.6')
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0.6
+}
+
+function orcaBin(): string {
+  const env = (process.env.ORCA_CLI_COMMAND || '').trim()
+  if (env) return env
+  const appBin = '/Applications/Orca.app/Contents/Resources/bin/orca'
+  return existsSync(appBin) ? appBin : 'orca'
+}
+
+function cleanEnv(extra?: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!k.startsWith('ORCA_') && v !== undefined) env[k] = v
   }
-  const data = (await res.json().catch(() => ({}))) as Record<string, any>
-  if (!res.ok) throw new Error(String(data.error || 'HTTP ' + res.status))
-  return data
+  return { ...env, ...(extra || {}) }
+}
+
+async function runOrca(
+  args: string[],
+  opts?: { timeoutMs?: number; cleanEnv?: boolean; extraEnv?: Record<string, string>; cwd?: string }
+): Promise<{ rc: number; parsed: AnyRec | null; stdout: string; stderr: string }> {
+  const env = opts?.cleanEnv ? cleanEnv(opts.extraEnv) : opts?.extraEnv ? cleanEnv(opts.extraEnv) : undefined
+  return new Promise((resolve) => {
+    execFile(
+      orcaBin(),
+      args,
+      { timeout: opts?.timeoutMs ?? 120000, env, cwd: opts?.cwd, maxBuffer: 32 * 1024 * 1024 },
+      (err: any, stdout: string, stderr: string) => {
+        let parsed: AnyRec | null = null
+        try {
+          parsed = JSON.parse(String(stdout || ''))
+        } catch {
+          parsed = null
+        }
+        const rc = err ? (typeof err.code === 'number' ? err.code : 1) : 0
+        resolve({ rc, parsed, stdout: String(stdout || ''), stderr: String(stderr || '') })
+      }
+    )
+  })
+}
+
+function dig(obj: any, ...path: (string | number)[]): any {
+  let cur = obj
+  for (const k of path) {
+    if (cur === null || typeof cur !== 'object') return undefined
+    cur = cur[k as any]
+  }
+  return cur
+}
+
+function findFirst(obj: any, key: string): any {
+  if (obj && typeof obj === 'object') {
+    if (key in obj && obj[key]) return obj[key]
+    for (const v of Object.values(obj)) {
+      const f = findFirst(v, key)
+      if (f) return f
+    }
+  }
+  return undefined
+}
+
+function findTermHandle(obj: any): string | null {
+  if (typeof obj === 'string') return obj.startsWith('term_') ? obj : null
+  if (obj && typeof obj === 'object') {
+    for (const v of Object.values(obj)) {
+      const f = findTermHandle(v)
+      if (f) return f
+    }
+  }
+  return null
+}
+
+function slugify(text: string, fallback = 'task'): string {
+  const s = String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/g, '')
+  return s || fallback
+}
+
+function orcaError(parsed: any, out: string, err: string, rc: number): string {
+  const m = dig(parsed, 'error', 'message') || dig(parsed, 'result', 'error') || err || out || 'orca exited ' + rc
+  return String(m).slice(0, 500)
+}
+
+function worktreeIdFrom(result: any): string | undefined {
+  let wid = dig(result, 'worktree', 'id') || result?.worktreeId || findFirst(result, 'worktreeId')
+  if (!wid && typeof result?.id === 'string' && result.id.includes('::')) wid = result.id
+  return wid
+}
+
+function launchHandleFrom(result: any): string | undefined {
+  return (
+    dig(result, 'launch', 'outcome', 'handle') ||
+    dig(result, 'outcome', 'handle') ||
+    result?.agentTerminalHandle ||
+    findFirst(result?.launch || {}, 'handle') ||
+    findFirst(result, 'handle')
+  )
+}
+
+/* ---------------- catalog fetchers ---------------- */
+
+const modelsCache = new Map<string, { ts: number; models: ModelT[] }>()
+const readmeCache = new Map<string, string>()
+
+async function fetchProjects(): Promise<ProjectT[]> {
+  const { rc, parsed, stdout, stderr } = await runOrca(['project', 'list', '--json'], { timeoutMs: 60000 })
+  if (rc !== 0 || !parsed) throw new Error('orca project list failed: ' + (stderr || stdout || rc))
+  const rows = dig(parsed, 'result', 'projects') || []
+  return rows
+    .filter((p: any) => p?.id)
+    .map((p: any) => {
+      const ri = p.repoIcon || {}
+      let icon: string | null = null
+      if (ri.type === 'image' && typeof ri.src === 'string' && ri.src) {
+        if (/^https?:\/\//.test(ri.src)) icon = ri.src
+        else if (ri.src.startsWith('data:')) icon = String(p.displayName || '').toLowerCase().includes('voxta') ? 'voxta-icon' : null
+      }
+      return {
+        id: p.id,
+        displayName: p.displayName || p.id,
+        icon,
+        badgeColor: p.badgeColor || null,
+        sourceRepoIds: p.sourceRepoIds || []
+      } as ProjectT & { sourceRepoIds?: string[] }
+    })
+}
+
+async function fetchAgents(): Promise<AgentT[]> {
+  const { rc, parsed, stdout, stderr } = await runOrca(['agent', 'installed', '--json'], { timeoutMs: 60000 })
+  if (rc !== 0 || !parsed) throw new Error('orca agent installed failed: ' + (stderr || stdout || rc))
+  return (dig(parsed, 'result', 'agents') || [])
+    .filter((a: any) => a?.id)
+    .map((a: any) => ({ id: a.id, name: a.name || a.id, default: !!a.default }))
+}
+
+async function fetchModels(agentId: string): Promise<ModelT[]> {
+  const hit = modelsCache.get(agentId)
+  if (hit && Date.now() - hit.ts < 600000) return hit.models
+  const { rc, parsed, stdout, stderr } = await runOrca(['agent', 'models', '--agent', agentId, '--json'], { timeoutMs: 180000 })
+  if (rc !== 0 || !parsed) throw new Error('orca agent models failed: ' + (stderr || stdout || rc))
+  const models = (dig(parsed, 'result', 'models') || [])
+    .filter((m: any) => m?.id)
+    .map((m: any) => ({
+      id: m.id,
+      label: m.label || m.id,
+      isDefault: !!m.isDefault,
+      efforts: (m.efforts || []).filter((e: any) => e?.value).map((e: any) => ({ value: e.value, label: e.label || e.value }))
+    }))
+  modelsCache.set(agentId, { ts: Date.now(), models })
+  return models
+}
+
+async function botAvatarCodes(): Promise<Record<string, string>> {
+  const codes: Record<string, string> = {}
+  const dir = join(homedir(), '.orca', 'bots')
+  let entries: string[] = []
+  try {
+    entries = await readdir(dir)
+  } catch {
+    return codes
+  }
+  for (const entry of entries) {
+    try {
+      const data = JSON.parse(await readFile(join(dir, entry, 'bot.json'), 'utf-8'))
+      const av = String(data.avatar || '')
+      const code = av.includes(':') ? av.split(':').pop()!.trim().toUpperCase() : ''
+      if (data.id && code) codes[data.id] = code
+    } catch {}
+  }
+  return codes
+}
+
+async function fetchBots(): Promise<BotT[]> {
+  const { rc, parsed, stdout, stderr } = await runOrca(['bot', 'list', '--json'], { timeoutMs: 60000 })
+  if (rc !== 0 || !parsed) throw new Error('orca bot list failed: ' + (stderr || stdout || rc))
+  const codes = await botAvatarCodes()
+  return (dig(parsed, 'result', 'bots') || [])
+    .filter((b: any) => b?.id || b?.name)
+    .map((b: any) => ({
+      id: b.id,
+      name: b.name || b.id,
+      agent: b.agent || null,
+      paused: !!b.paused,
+      specialty: b.specialty || '',
+      chats: dig(b, 'chats', 'count') ?? null,
+      avatarCode: codes[b.id] || null,
+      icon: null
+    }))
+}
+
+/* ---------------- jobs storage ---------------- */
+
+let jobsCache: DispatchJob[] | null = null
+
+async function listJobs(orca: OrcaWorkerApi): Promise<DispatchJob[]> {
+  if (!jobsCache) {
+    const v = await orca.storage.get('jobs')
+    jobsCache = Array.isArray(v) ? (v as DispatchJob[]) : []
+  }
+  return jobsCache
+}
+
+async function saveJobs(orca: OrcaWorkerApi): Promise<void> {
+  if (jobsCache) await orca.storage.set('jobs', jobsCache.slice(-100))
+}
+
+async function updateJob(orca: OrcaWorkerApi, jobId: string, fields: Partial<DispatchJob>): Promise<void> {
+  const jobs = await listJobs(orca)
+  const j = jobs.find((x) => x.id === jobId)
+  if (j) Object.assign(j, fields)
+  await saveJobs(orca)
+}
+
+/* ---------------- seeded shell cleanup ---------------- */
+
+async function closeSeededShell(worktreeId: string | undefined, slug: string, keepHandle?: string): Promise<void> {
+  if (!worktreeId) return
+  const { rc, parsed } = await runOrca(
+    ['terminal', 'list', '--worktree', 'id:' + worktreeId, '--include-visual-layouts', '--json'],
+    { timeoutMs: 60000 }
+  )
+  if (rc !== 0 || !parsed) return
+  const rows = dig(parsed, 'result', 'terminals') || []
+  for (const t of rows) {
+    const handle = t?.handle
+    if (!handle || handle === keepHandle) continue
+    if (t.agentIdentity) continue
+    if (slug && t.title !== slug) continue
+    await runOrca(['terminal', 'close', '--terminal', handle, '--tab', '--json'], { timeoutMs: 30000 })
+  }
+}
+
+/* ---------------- dispatcher terminal (bot mail identity) ---------------- */
+
+let dispatcherCache: string | null = null
+
+async function ensureDispatcher(orca: OrcaWorkerApi): Promise<string | null> {
+  if (dispatcherCache) return dispatcherCache
+  const envFrom = (process.env.ORCA_DISPATCH_FROM || '').trim()
+  if (envFrom) {
+    dispatcherCache = envFrom
+    return envFrom
+  }
+  try {
+    const v = await orca.storage.get('dispatcherHandle')
+    if (typeof v === 'string' && v) {
+      const { rc } = await runOrca(['terminal', 'show', '--terminal', v, '--json'], { timeoutMs: 30000 })
+      if (rc === 0) {
+        dispatcherCache = v
+        return v
+      }
+    }
+  } catch {}
+  const { rc, parsed } = await runOrca(['terminal', 'create', '--title', 'Orca Dispatch', '--json'], { timeoutMs: 60000 })
+  if (rc === 0 && parsed) {
+    const handle = findTermHandle(parsed.result || parsed)
+    if (handle) {
+      dispatcherCache = handle
+      try {
+        await orca.storage.set('dispatcherHandle', handle)
+      } catch {}
+      return handle
+    }
+  }
+  return null
+}
+
+/* ---------------- bot Home sessions ---------------- */
+
+async function loadBotHomes(orca: OrcaWorkerApi): Promise<Record<string, string>> {
+  try {
+    const v = await orca.storage.get('botHomes')
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, string>) : {}
+  } catch {
+    return {}
+  }
+}
+
+async function agentWorkspace(sessionId: string): Promise<string | null> {
+  const { rc, parsed } = await runOrca(['agent', 'show', 'orca_session_id:' + sessionId, '--json'], { timeoutMs: 30000 })
+  if (rc !== 0 || !parsed) return null
+  const places = dig(parsed, 'result', 'places') || []
+  return places[0]?.workspace || null
+}
+
+const SEED_BOT_HOMES: Record<string, string> = {
+  // Verified homes on the author's machine; validated live before use, so
+  // they are harmless no-ops anywhere else.
+  'fa842645-1329-48b9-81cf-2f885e96fa9a': 'c4cbde9c-1bc9-4f37-ab90-dfe62c68d868',
+  '1278b296-e53d-4686-b7d0-e69f043e0ccd': '009f8644-920a-4120-a613-7b62a4946052'
+}
+
+async function botHomeSession(orca: OrcaWorkerApi, botId: string, botName: string): Promise<string | null> {
+  const homes = { ...SEED_BOT_HOMES, ...(await loadBotHomes(orca)) }
+  const sid = homes[botId]
+  if (sid && (await agentWorkspace(sid)) === botName) return sid
+  let bots: BotT[] = []
+  try {
+    bots = await fetchBots()
+  } catch {
+    return null
+  }
+  const bot = bots.find((b) => b.id === botId)
+  if (!bot || bot.chats !== 1) return null
+  const { rc, parsed } = await runOrca(['agent', 'list', '--json'], { timeoutMs: 60000 })
+  if (rc !== 0 || !parsed) return null
+  const rows = (dig(parsed, 'result', 'agents') || []).filter(
+    (a: any) => a?.workspace === botName && a?.kind === 'chat' && a?.orcaSessionId
+  )
+  if (rows.length !== 1) return null
+  const learned = rows[0].orcaSessionId
+  const all = await loadBotHomes(orca)
+  all[botId] = learned
+  try {
+    await orca.storage.set('botHomes', all)
+  } catch {}
+  return learned
+}
+
+async function learnHome(orca: OrcaWorkerApi, botId: string, botName: string, requestId: string): Promise<void> {
+  const dispatcher = await ensureDispatcher(orca)
+  if (!dispatcher || !requestId) return
+  const deadline = Date.now() + 300000
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15000))
+    const { rc, parsed } = await runOrca(['orchestration', 'check', '--json'], {
+      timeoutMs: 60000,
+      cleanEnv: true,
+      extraEnv: { ORCA_TERMINAL_HANDLE: dispatcher }
+    })
+    if (rc !== 0 || !parsed) continue
+    for (const m of dig(parsed, 'result', 'messages') || []) {
+      const payload = m?.payload || {}
+      if (payload.requestId !== requestId) continue
+      const from = String(m?.from || '')
+      if (!from.startsWith('orca_session_id:')) continue
+      const sid = from.split(':').slice(1).join(':')
+      if ((await agentWorkspace(sid)) === botName) {
+        const homes = await loadBotHomes(orca)
+        homes[botId] = sid
+        try {
+          await orca.storage.set('botHomes', homes)
+        } catch {}
+        return
+      }
+    }
+  }
+}
+
+/* ---------------- dispatch runners ---------------- */
+
+function modelAttempts(job: DispatchJob): { mdl?: string; eff?: string; note: string }[] {
+  const modelId = job.modelId || undefined
+  const effort = job.effort || undefined
+  const attempts: { mdl?: string; eff?: string; note: string }[] = []
+  if (modelId) {
+    if (effort && job.agent !== 'opencode') {
+      attempts.push({ mdl: modelId, eff: effort, note: 'model · effort ' + effort + ' applied' })
+      attempts.push({ mdl: modelId, note: 'model applied (effort dropped)' })
+    } else if (effort) {
+      attempts.push({ mdl: modelId, note: 'model applied (effort not supported for OpenCode)' })
+    } else {
+      attempts.push({ mdl: modelId, note: 'model applied' })
+    }
+    attempts.push({ note: 'agent default (model could not be applied)' })
+  } else {
+    attempts.push({ note: 'agent default' })
+  }
+  return attempts
+}
+
+async function doWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
+  if (!job.modelId) {
+    const args = [
+      'worktree', 'create',
+      '--project', job.projectId!,
+      '--name', job.name,
+      '--no-parent',
+      '--agent', job.agent!,
+      '--prompt', agentPrompt,
+      '--json'
+    ]
+    const { rc, parsed, stdout, stderr } = await runOrca(args, { timeoutMs: 300000 })
+    if (rc === 0 && parsed && parsed.ok !== false) {
+      const result = parsed.result || parsed
+      const wid = worktreeIdFrom(result)
+      const handle = launchHandleFrom(result)
+      await closeSeededShell(wid, job.name, handle)
+      await updateJob(orca, job.id, {
+        status: 'dispatched',
+        worktreeId: wid || null,
+        handle: handle || null,
+        surface: dig(result, 'launch', 'outcome', 'kind') || null,
+        error: null
+      })
+    } else {
+      await updateJob(orca, job.id, { status: 'failed', error: orcaError(parsed, stdout, stderr, rc) })
+    }
+    return
+  }
+  // Orca refuses --model for OpenCode on a NEW worktree: create bare first,
+  // then launch the agent into it with the model.
+  const created = await runOrca(
+    ['worktree', 'create', '--project', job.projectId!, '--name', job.name, '--no-parent', '--json'],
+    { timeoutMs: 300000 }
+  )
+  if (created.rc !== 0 || !created.parsed || created.parsed.ok === false) {
+    await updateJob(orca, job.id, { status: 'failed', error: orcaError(created.parsed, created.stdout, created.stderr, created.rc) })
+    return
+  }
+  const wid = worktreeIdFrom(created.parsed.result || created.parsed)
+  if (!wid) {
+    await updateJob(orca, job.id, { status: 'failed', error: 'worktree created but its id was not returned' })
+    return
+  }
+  let lastError = ''
+  for (const att of modelAttempts(job)) {
+    const args = ['agent', 'launch', '--agent', job.agent!, '--worktree', 'id:' + wid]
+    if (att.mdl) {
+      args.push('--model', att.mdl)
+      if (att.eff) args.push('--effort', att.eff)
+    }
+    args.push('--prompt', agentPrompt, '--json')
+    const r = await runOrca(args, { timeoutMs: 300000 })
+    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) {
+      const res2 = r.parsed.result || r.parsed
+      const handle = launchHandleFrom(res2)
+      await closeSeededShell(wid, job.name, handle)
+      await updateJob(orca, job.id, {
+        status: 'dispatched',
+        worktreeId: wid,
+        handle: handle || null,
+        surface: dig(res2, 'launch', 'outcome', 'kind') || dig(res2, 'outcome', 'kind') || null,
+        note: att.note,
+        error: null
+      })
+      return
+    }
+    lastError = orcaError(r.parsed, r.stdout, r.stderr, r.rc)
+    if (r.rc === 124) break
+  }
+  await updateJob(orca, job.id, {
+    status: 'failed',
+    worktreeId: wid,
+    error: 'worktree created, but agent launch failed: ' + lastError
+  })
+}
+
+async function doFloating(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
+  let lastError = ''
+  for (const att of modelAttempts(job)) {
+    const args = ['agent', 'launch', '--worktree', 'id:global-floating-terminal', '--agent', job.agent!]
+    if (att.mdl) {
+      args.push('--model', att.mdl)
+      if (att.eff) args.push('--effort', att.eff)
+    }
+    args.push('--prompt', agentPrompt, '--json')
+    const r = await runOrca(args, { timeoutMs: 180000, cleanEnv: true })
+    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) {
+      const result = r.parsed.result || r.parsed
+      await updateJob(orca, job.id, {
+        status: 'dispatched',
+        worktreeId: result.worktreeId || 'global-floating-terminal',
+        handle: launchHandleFrom(result) || null,
+        surface: dig(result, 'outcome', 'kind') || dig(result, 'launch', 'outcome', 'kind') || null,
+        note: att.note === 'agent default' ? 'floating window chat' : att.note,
+        error: null
+      })
+      return
+    }
+    lastError = orcaError(r.parsed, r.stdout, r.stderr, r.rc)
+    if (r.rc === 124) break
+  }
+  await updateJob(orca, job.id, { status: 'failed', error: lastError })
+}
+
+async function doBot(orca: OrcaWorkerApi, job: DispatchJob, bodyText: string): Promise<void> {
+  const homeSid = job.botId ? await botHomeSession(orca, job.botId, job.botName || '') : null
+  if (homeSid) {
+    const { rc, parsed, stdout, stderr } = await runOrca(
+      ['agent', 'send', 'orca_session_id:' + homeSid, bodyText, '--json'],
+      { timeoutMs: 120000 }
+    )
+    if (rc === 0 && parsed && parsed.ok !== false) {
+      const result = parsed.result || parsed
+      await updateJob(orca, job.id, {
+        status: 'dispatched',
+        handle: result.requestId || findFirst(result, 'requestId') || result.id || null,
+        surface: 'home-chat',
+        note: 'normal message to Home chat',
+        error: null
+      })
+      return
+    }
+    if (rc === 124) {
+      await updateJob(orca, job.id, { status: 'failed', error: 'agent send to Home chat timed out (message may have landed)' })
+      return
+    }
+    // Pre-acceptance failure: fall through to the handoff path below.
+  }
+  const base = [
+    'orchestration', 'send',
+    '--to', 'bot:' + (job.botId || job.botName || ''),
+    '--type', 'handoff',
+    '--subject', job.name,
+    '--body', bodyText
+  ]
+  const attempts: { from?: string; note: string }[] = []
+  const dispatcher = await ensureDispatcher(orca)
+  if (dispatcher) attempts.push({ from: dispatcher, note: 'direct via dispatcher' })
+  attempts.push({ note: 'via launching session (fallback)' })
+  let lastError = ''
+  for (const att of attempts) {
+    const args = [...base]
+    if (att.from) args.push('--from', att.from)
+    args.push('--json')
+    const r = await runOrca(args, { timeoutMs: 180000, cleanEnv: !!att.from })
+    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) {
+      const result = r.parsed.result || r.parsed
+      const messageId = result.id || findFirst(result, 'messageId') || dig(result, 'message', 'id')
+      await updateJob(orca, job.id, {
+        status: 'dispatched',
+        handle: messageId || null,
+        surface: 'bot-chat',
+        note: att.note,
+        error: null
+      })
+      if (!homeSid && job.botId) {
+        void learnHome(orca, job.botId, job.botName || '', String(messageId || '')).catch(() => {})
+      }
+      return
+    }
+    lastError = orcaError(r.parsed, r.stdout, r.stderr, r.rc)
+    const lowered = lastError.toLowerCase()
+    if (att.from && r.rc !== 124 && ['from', 'caller', 'identity', 'session', 'handle', 'stale', 'not found', 'no such'].some((k) => lowered.includes(k))) {
+      continue
+    }
+    break
+  }
+  await updateJob(orca, job.id, { status: 'failed', error: lastError })
+}
+
+async function saveAttachments(jobName: string, atts: { name: string; dataUrl: string }[]): Promise<{ names: string[]; suffix: string }> {
+  const dir = join(tmpdir(), 'orca-dispatch-attachments')
+  await mkdir(dir, { recursive: true })
+  const names: string[] = []
+  let suffix = ''
+  for (let i = 0; i < atts.length; i++) {
+    const m = /^data:image\/(png|jpeg|webp|gif);base64,(.+)$/s.exec(atts[i].dataUrl || '')
+    if (!m) throw new Error('attachment ' + (i + 1) + ' is not a supported image')
+    const blob = Buffer.from(m[2], 'base64')
+    if (blob.length > 8 * 1024 * 1024) throw new Error('attachment ' + (i + 1) + ' is too large (max 8 MB)')
+    const ext = m[1] === 'jpeg' ? 'jpg' : m[1]
+    const fname = jobName + '-' + i + '.' + ext
+    const full = join(dir, fname)
+    await writeFile(full, blob)
+    names.push(fname)
+    suffix += '\n\n[Attached image: ' + full + ' — please view it]'
+  }
+  return { names, suffix }
+}
+
+async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<{ job: DispatchJob }> {
+  const prompt = String(input.prompt || '').trim()
+  const mode = String(input.mode || 'worktree').trim().toLowerCase()
+  if (!['worktree', 'bot', 'floating'].includes(mode)) throw new Error('unknown mode: ' + mode)
+  if (!prompt) throw new Error('prompt is empty')
+  if (prompt.length > 8000) throw new Error('prompt too long (max 8000 chars)')
+  const rawAtts = (input as any).attachments
+  if (rawAtts !== undefined && (!Array.isArray(rawAtts) || rawAtts.length > 4)) {
+    throw new Error('attachments must be a list of at most 4 images')
+  }
+
+  const projects = mode === 'worktree' || input.projectId ? await fetchProjects() : []
+  const projById = new Map(projects.map((p) => [p.id, p]))
+  if (mode === 'worktree' && !projById.has(String(input.projectId || ''))) {
+    throw new Error('unknown project: ' + input.projectId)
+  }
+  if (input.projectId && !projById.has(String(input.projectId))) {
+    throw new Error('unknown project: ' + input.projectId)
+  }
+
+  const baseSlug = slugify(String((input as any).name || '').trim() || prompt.split('\n')[0])
+  const now = new Date()
+  const stamp = String(now.getMonth() + 1).padStart(2, '0') + String(now.getDate()).padStart(2, '0') + '-' +
+    String(now.getHours()).padStart(2, '0') + String(now.getMinutes()).padStart(2, '0') + String(now.getSeconds()).padStart(2, '0')
+  const job: DispatchJob = {
+    id: Math.random().toString(16).slice(2, 14),
+    name: baseSlug + '-' + stamp,
+    mode,
+    projectId: input.projectId || null,
+    projectName: input.projectId ? projById.get(String(input.projectId))?.displayName || null : null,
+    botId: null,
+    botName: null,
+    agent: null,
+    modelId: null,
+    modelLabel: null,
+    effort: null,
+    prompt,
+    status: 'dispatching',
+    createdAt: now.toISOString(),
+    worktreeId: null,
+    handle: null,
+    surface: null,
+    note: null,
+    error: null,
+    attachments: []
+  } as DispatchJob
+
+  let agentPrompt = prompt
+  if (Array.isArray(rawAtts) && rawAtts.length) {
+    const saved = await saveAttachments(job.name, rawAtts)
+    job.attachments = saved.names
+    agentPrompt = prompt + saved.suffix
+  }
+
+  let botBody = ''
+  if (mode === 'bot') {
+    const bots = await fetchBots()
+    const ref = String(input.botId || input.botName || '')
+    const bot = bots.find((b) => ref && (b.id === ref || b.name === ref))
+    if (!bot) throw new Error('unknown bot: ' + ref)
+    if (bot.paused) throw new Error('bot is paused: ' + bot.name)
+    job.botId = bot.id
+    job.botName = bot.name
+    job.agent = bot.agent
+    botBody = input.projectId
+      ? 'Project context: ' + job.projectName + ' (' + input.projectId + ')\n\n' + agentPrompt
+      : agentPrompt
+  } else {
+    const agents = await fetchAgents()
+    const agentIds = agents.map((a) => a.id)
+    let agent = String(input.agent || '').trim()
+    if (!agent) agent = (agents.find((a) => a.default) || agents[0] || {}).id || ''
+    if (!agentIds.includes(agent)) throw new Error('unknown agent: ' + agent)
+    job.agent = agent
+    const modelId = String(input.modelId || '').trim()
+    const effort = String(input.effort || 'default').trim().toLowerCase()
+    if (modelId) {
+      const catalog = await fetchModels(agent)
+      const model = catalog.find((m) => m.id === modelId)
+      if (!model) throw new Error('unknown model for ' + agent + ': ' + modelId)
+      if (effort !== 'default' && !model.efforts.some((e) => e.value === effort)) {
+        throw new Error('effort ' + effort + ' not available for model ' + modelId)
+      }
+      job.modelId = modelId
+      job.modelLabel = model.label
+      job.effort = effort !== 'default' ? effort : null
+    } else if (effort !== 'default') {
+      throw new Error('pick a model to set reasoning effort')
+    }
+  }
+
+  const jobs = await listJobs(orca)
+  jobs.push(job)
+  await saveJobs(orca)
+
+  void (async () => {
+    try {
+      if (mode === 'worktree') await doWorktree(orca, job, agentPrompt)
+      else if (mode === 'floating') await doFloating(orca, job, agentPrompt)
+      else await doBot(orca, job, botBody)
+    } catch (e) {
+      await updateJob(orca, job.id, { status: 'failed', error: String((e as any)?.message || e).slice(0, 500) })
+    }
+  })()
+  return { job: { ...job } }
+}
+
+/* ---------------- classifier routing ---------------- */
+
+let routeCatalogCache: { ts: number; opts: { value: string; label: string; desc: string; icon: string | null }[] } = { ts: 0, opts: [] }
+const routeCache = new Map<string, { ts: number; out: any }>()
+
+async function loadRouteExamples(orca: OrcaWorkerApi): Promise<{ text: string; targetValue: string }[]> {
+  try {
+    const v = await orca.storage.get('routeExamples')
+    return Array.isArray(v) ? (v as any) : []
+  } catch {
+    return []
+  }
+}
+
+async function readmeDesc(path: string | undefined): Promise<string> {
+  if (!path) return ''
+  if (readmeCache.has(path)) return readmeCache.get(path)!
+  let text = ''
+  for (const name of ['README.md', 'readme.md', 'README']) {
+    try {
+      text = await readFile(join(path, name), 'utf-8')
+      break
+    } catch {}
+  }
+  const lines: string[] = []
+  for (const line of text.split('\n')) {
+    const s = line.replace(/!\[.*?\]\(.*?\)/g, '').replace(/\[([^\]]+)\]\(.*?\)/g, '$1').trim().replace(/^[#>*`_~-]+/, '').trim()
+    if (s && !s.startsWith('<')) lines.push(s)
+    if (lines.join(' ').length > 300) break
+  }
+  const desc = lines.join(' ').slice(0, 300)
+  readmeCache.set(path, desc)
+  return desc
+}
+
+async function routeCatalog(): Promise<{ value: string; label: string; desc: string; icon: string | null }[]> {
+  const now = Date.now()
+  if (routeCatalogCache.opts.length && now - routeCatalogCache.ts < 60000) return routeCatalogCache.opts
+  const repos: Record<string, string> = {}
+  try {
+    const { parsed } = await runOrca(['repo', 'list', '--json'], { timeoutMs: 60000 })
+    for (const r of dig(parsed, 'result', 'repos') || []) {
+      if (r?.id && r?.path) repos[r.id] = r.path
+    }
+  } catch {}
+  const opts: { value: string; label: string; desc: string; icon: string | null }[] = []
+  for (const p of await fetchProjects()) {
+    let path: string | undefined
+    for (const rid of (p as any).sourceRepoIds || []) {
+      if (repos[rid]) { path = repos[rid]; break }
+    }
+    opts.push({
+      value: 'project:' + p.id,
+      label: p.displayName,
+      desc: (await readmeDesc(path)) || p.displayName,
+      icon: p.icon || null
+    })
+  }
+  for (const b of await fetchBots()) {
+    if (b.paused) continue
+    opts.push({ value: 'bot:' + b.id, label: b.name, desc: (b.specialty || b.name).slice(0, 300), icon: b.icon || null })
+  }
+  opts.push({ value: 'floating', label: 'Floating window', desc: "General chat in Orca's floating workspace, no project or bot", icon: null })
+  routeCatalogCache = { ts: now, opts }
+  return opts
+}
+
+async function routeState(orca: OrcaWorkerApi, text: string, hasAttachments: boolean, opts: { value: string; label: string; desc: string }[]): Promise<string> {
+  const lines = ['Dispatch this task in Orca Dispatch. Pick the single best target.', 'Targets (value = label — what it is for):']
+  for (const o of opts) lines.push('- ' + o.value + ' = ' + o.label + ' — ' + o.desc)
+  const examples = await loadRouteExamples(orca)
+  if (examples.length) {
+    lines.push('Past routing examples (user-corrected):')
+    for (const e of examples.slice(-12)) lines.push('- ' + JSON.stringify(String(e.text || '').slice(0, 120)) + ' -> ' + e.targetValue)
+  }
+  lines.push('Task: ' + text)
+  if (hasAttachments) lines.push('(The task includes attached image(s).)')
+  return lines.join('\n')
+}
+
+function cleanPrompt(text: string, opts: { label: string }[]): string {
+  let t = text.trim()
+  const labels = [...new Set(opts.map((o) => o.label))].sort((a, b) => b.length - a.length)
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  for (const lab of labels) {
+    const patterns = [
+      new RegExp('^(send|route|dispatch|give|file|log|post|ask|tell)\\s+(to\\s+)?' + esc(lab) + '\\s*[:\\-—]\\s*', 'i'),
+      new RegExp('^' + esc(lab) + '\\s*[:\\-—]\\s*', 'i')
+    ]
+    for (const pat of patterns) {
+      const cleaned = t.replace(pat, '')
+      if (cleaned !== t && cleaned.trim()) return cleaned.trim()
+    }
+  }
+  return t
+}
+
+async function fetchJson(url: string, payload: unknown, headers: Record<string, string>): Promise<any> {
+  const ctl = new AbortController()
+  const timer = setTimeout(() => ctl.abort(), ROUTER_TIMEOUT_MS())
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(payload),
+      signal: ctl.signal
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error('HTTP ' + res.status + ': ' + String((data as any)?.error?.message || (data as any)?.error || '').slice(0, 200))
+    return data
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function classifyJev(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi): Promise<{ choice: string; confidence: number; model?: string } | null> {
+  const key = (process.env.TYPESAFE_API_KEY || process.env.ORCA_ROUTER_API_KEY || '').trim()
+  if (!key) throw new Error('missing TYPESAFE_API_KEY')
+  const base = ROUTER_BASE_URL() || 'https://api.typesafe.ai'
+  const criteria: Record<string, string> = {}
+  for (const o of opts) criteria[o.value] = (o.label + ' — ' + o.desc).slice(0, 300)
+  const data = await fetchJson(base + '/v1/systemone', {
+    model: ROUTER_MODEL(),
+    state: await routeState(orca, text, hasAtt, opts),
+    questions: {
+      route: {
+        type: 'choice',
+        instructions: 'Which single target should receive this task? Projects are for code changes in a repo worktree; bots are named assistants for their specialty (status, logging, social, job search); Floating window is a general chat with no project or bot.',
+        criteria
+      }
+    }
+  }, { Authorization: 'Bearer ' + key })
+  const ans = (data?.answers || {}).route || {}
+  if (!criteria[ans.choice]) throw new Error('invalid choice from provider')
+  const conf = ans.confidence ?? (ans.probabilities || {})[ans.choice] ?? 0
+  return { choice: ans.choice, confidence: Number(conf), model: data.model || ROUTER_MODEL() }
+}
+
+async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi): Promise<{ choice: string; confidence: number; model?: string } | null> {
+  const provider = ROUTER_PROVIDER()
+  const defaults: Record<string, [string, string]> = {
+    openai: ['https://api.openai.com/v1', process.env.OPENAI_API_KEY || process.env.ORCA_ROUTER_API_KEY || ''],
+    openrouter: ['https://openrouter.ai/api/v1', process.env.OPENROUTER_API_KEY || process.env.ORCA_ROUTER_API_KEY || ''],
+    ollama: ['http://127.0.0.1:11434/v1', 'ollama']
+  }
+  const [defBase, defKey] = defaults[provider] || ['', '']
+  const base = ROUTER_BASE_URL() || defBase
+  const key = (process.env.ORCA_ROUTER_API_KEY || defKey || '').trim()
+  const model = ROUTER_MODEL()
+  if (!base || !model || model === 'jev-1.14.0') throw new Error('missing ROUTER_MODEL or base URL for provider ' + provider)
+  if (!key) throw new Error('missing API key for provider ' + provider)
+  const values = opts.map((o) => o.value)
+  const payload: AnyRec = {
+    model,
+    messages: [
+      { role: 'system', content: 'You route tasks to exactly one target. Reply with JSON only: {"target":"<one of the listed values>","confidence":0..1}' },
+      { role: 'user', content: await routeState(orca, text, hasAtt, opts) }
+    ],
+    temperature: 0
+  }
+  const headers = { Authorization: 'Bearer ' + key }
+  let data: any
+  try {
+    data = await fetchJson(base + '/chat/completions', { ...payload, response_format: { type: 'json_object' } }, headers)
+  } catch {
+    data = await fetchJson(base + '/chat/completions', payload, headers)
+  }
+  const content = dig(data, 'choices', 0, 'message', 'content')
+  if (typeof content !== 'string') throw new Error('no completion content')
+  const cleaned = content.trim().replace(/^```(?:json)?|```$/gm, '').trim()
+  const parsed = JSON.parse(cleaned)
+  if (!values.includes(parsed.target)) throw new Error('invalid choice from provider')
+  const conf = parseFloat(parsed.confidence)
+  return { choice: parsed.target, confidence: Number.isFinite(conf) ? Math.min(1, Math.max(0, conf)) : 0, model }
+}
+
+async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean): Promise<any> {
+  const provider = ROUTER_PROVIDER()
+  const baseOut: any = { targetValue: null, suggestedValue: null, label: null, icon: null, confidence: 0, cleanedPrompt: text, provider }
+  if (provider === 'off' || !text.trim()) {
+    baseOut.reason = 'off'
+    return baseOut
+  }
+  const examples = await loadRouteExamples(orca)
+  const cacheKey = [provider, ROUTER_MODEL(), text, String(hasAtt), examples.length].join('|')
+  const hit = routeCache.get(cacheKey)
+  if (hit && Date.now() - hit.ts < 300000) return hit.out
+  const opts = await routeCatalog()
+  let result: { choice: string; confidence: number; model?: string } | null = null
+  let err = ''
+  try {
+    if (provider === 'jev') result = await classifyJev(text, hasAtt, opts, orca)
+    else if (['openai', 'openrouter', 'ollama'].includes(provider)) result = await classifyOpenAI(text, hasAtt, opts, orca)
+    else err = 'unknown provider ' + provider
+  } catch (e: any) {
+    err = String(e?.message || e)
+  }
+  if (!result) {
+    baseOut.reason = 'unavailable'
+    baseOut.detail = err.slice(0, 160)
+    return baseOut
+  }
+  const opt = opts.find((o) => o.value === result.choice)
+  const conf = Math.round(result.confidence * 1000) / 1000
+  const out: any = {
+    targetValue: conf >= ROUTER_THRESHOLD() ? result.choice : null,
+    suggestedValue: result.choice,
+    label: opt ? opt.label : result.choice,
+    icon: opt ? opt.icon : null,
+    confidence: conf,
+    cleanedPrompt: cleanPrompt(text, opts),
+    provider,
+    model: result.model || ROUTER_MODEL()
+  }
+  if (conf < ROUTER_THRESHOLD()) out.reason = 'low_confidence'
+  routeCache.set(cacheKey, { ts: Date.now(), out })
+  return out
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -37,42 +921,46 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('targets.get', async () => {
-    const [p, b] = await Promise.all([api('/api/projects'), api('/api/bots')])
-    return { projects: p.projects, bots: b.bots }
+    const [projects, bots] = await Promise.all([fetchProjects(), fetchBots()])
+    return { projects, bots }
   })
 
-  orca.panels.handle('agents.get', async () => {
-    const a = await api('/api/agents')
-    return { agents: a.agents }
+  orca.panels.handle('agents.get', async () => ({ agents: await fetchAgents() }))
+
+  orca.panels.handle('models.get', async ({ agent }: { agent: string }) => ({ models: await fetchModels(agent) }))
+
+  orca.panels.handle('jobs.get', async () => ({ jobs: await listJobs(orca) }))
+
+  orca.panels.handle('dispatch.send', async (input: DispatchInput) => dispatchSend(orca, input))
+
+  orca.panels.handle('route.classify', async ({ text, hasAttachments }: { text: string; hasAttachments?: boolean }) => {
+    const t = String(text || '').trim().slice(0, 4000)
+    if (t.length < 3) return { targetValue: null, suggestedValue: null, confidence: 0, reason: 'too_short' }
+    return classifyRoute(orca, t, !!hasAttachments)
   })
 
-  orca.panels.handle('models.get', async ({ agent }) => {
-    const m = await api('/api/models?agent=' + encodeURIComponent(agent))
-    return { models: m.models }
-  })
-
-  orca.panels.handle('jobs.get', async () => {
-    const j = await api('/api/jobs')
-    return { jobs: j.jobs }
-  })
-
-  orca.panels.handle('dispatch.send', async (input) => {
-    const d = await api('/api/dispatch', { method: 'POST', body: input })
-    return { job: d.job }
-  })
-
-  orca.panels.handle('route.classify', async ({ text, hasAttachments }) => {
-    const r = await api('/api/route', { method: 'POST', body: { text, hasAttachments: !!hasAttachments } })
-    return r as any
-  })
-
-  orca.panels.handle('route.correct', async (input) => {
-    await api('/api/route/correct', { method: 'POST', body: input })
+  orca.panels.handle('route.correct', async (input: { text: string; targetValue: string; classifiedValue?: string | null }) => {
+    const text = String(input.text || '').trim().slice(0, 400)
+    const target = String(input.targetValue || '')
+    if (!text || !target) throw new Error('text and targetValue are required')
+    const opts = await routeCatalog()
+    if (!opts.some((o) => o.value === target)) throw new Error('unknown target: ' + target)
+    const examples = (await loadRouteExamples(orca)).filter((e: any) => !(e.text === text && e.targetValue === target))
+    examples.push({ text, targetValue: target })
+    try {
+      await orca.storage.set('routeExamples', examples.slice(-50))
+    } catch {}
     return { ok: true }
   })
 
-  orca.panels.handle('workspace.open', async ({ worktreeId }) => {
-    await api('/api/open', { method: 'POST', body: { worktreeId } })
+  orca.panels.handle('workspace.open', async ({ worktreeId }: { worktreeId: string }) => {
+    const { rc, parsed, stdout, stderr } = await runOrca(
+      ['worktree', 'activate', '--worktree', 'id:' + worktreeId, '--json'],
+      { timeoutMs: 120000 }
+    )
+    if (rc !== 0 || !parsed || parsed.ok === false) {
+      throw new Error(orcaError(parsed, stdout, stderr, rc))
+    }
     return { ok: true }
   })
 }
