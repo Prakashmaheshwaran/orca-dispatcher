@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "dispatcher",
   "name": "Dispatcher",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Dispatch tasks to Orca projects and bots from a native panel (backed by the local dispatch server included in this repo).",
   "license": "MIT",
   "engines": {

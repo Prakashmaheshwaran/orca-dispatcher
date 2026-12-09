@@ -61,6 +61,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { job: d.job }
   })
 
+  orca.panels.handle('route.classify', async ({ text, hasAttachments }) => {
+    const r = await api('/api/route', { method: 'POST', body: { text, hasAttachments: !!hasAttachments } })
+    return r as any
+  })
+
+  orca.panels.handle('route.correct', async (input) => {
+    await api('/api/route/correct', { method: 'POST', body: input })
+    return { ok: true }
+  })
+
   orca.panels.handle('workspace.open', async ({ worktreeId }) => {
     await api('/api/open', { method: 'POST', body: { worktreeId } })
     return { ok: true }

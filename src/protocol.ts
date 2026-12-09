@@ -48,6 +48,7 @@ export type DispatchInput = {
   modelId?: string
   effort?: string
   prompt: string
+  attachments?: { name: string; dataUrl: string }[]
 }
 
 declare module 'orca' {
@@ -58,6 +59,22 @@ declare module 'orca' {
     'jobs.get': { output: { jobs: DispatchJob[] } }
     'dispatch.send': { input: DispatchInput; output: { job: DispatchJob } }
     'workspace.open': { input: { worktreeId: string }; output: { ok: boolean } }
+    'route.classify': {
+      input: { text: string; hasAttachments?: boolean }
+      output: {
+        targetValue: string | null
+        suggestedValue?: string | null
+        label?: string | null
+        icon?: string | null
+        confidence: number
+        cleanedPrompt?: string
+        reason?: string
+      }
+    }
+    'route.correct': {
+      input: { text: string; targetValue: string; classifiedValue?: string | null }
+      output: { ok: boolean }
+    }
   }
   interface PluginPanelEvents {
     /** Posted by the cycle-target commands (Ctrl/⌘+E); the panel rotates its target. */

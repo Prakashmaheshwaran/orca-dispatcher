@@ -21,9 +21,11 @@ test('proxies panel requests to the local dispatch server', async () => {
     assert.deepEqual(await worker.request('dispatch.send', { mode: 'bot', botId: 'b1', prompt: 'hi' }), {
       job: { id: 'j1' }
     })
+    assert.deepEqual(await worker.request('route.classify', { text: 'hi' }), {})
     assert.deepEqual(calls, [
       { url: 'http://127.0.0.1:4789/api/jobs', method: 'GET' },
-      { url: 'http://127.0.0.1:4789/api/dispatch', method: 'POST' }
+      { url: 'http://127.0.0.1:4789/api/dispatch', method: 'POST' },
+      { url: 'http://127.0.0.1:4789/api/route', method: 'POST' }
     ])
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

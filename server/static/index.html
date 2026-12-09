@@ -227,6 +227,13 @@
   .attChip { position: relative; flex: none; }
   .attChip img { width: 56px; height: 56px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line-2); display: block; }
   .attRemove { position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%; background: #26262c; color: #fff; font-size: 11px; line-height: 1; display: grid; place-items: center; border: 1px solid #3a3a41; cursor: pointer; }
+  .routeChip { display: flex; align-items: center; gap: 8px; margin: 0 auto 10px; width: fit-content; max-width: 100%; padding: 6px 8px 6px 12px; border: 1px solid var(--line-2); border-radius: 999px; background: #141417; font-size: 12.5px; color: #d4d4d8; }
+  .routeChip[hidden] { display: none; }
+  .routeChip img { width: 18px; height: 18px; border-radius: 5px; object-fit: cover; }
+  .routeChip .conf { color: var(--green); font-weight: 600; }
+  .routeChip.low { border-color: #6e551f; color: #ffd479; }
+  .routeChip.low .conf { color: #ffd479; }
+  .routeChipClear { width: 20px; height: 20px; border-radius: 50%; background: #26262c; color: #fff; font-size: 11px; display: grid; place-items: center; flex: none; }
   .attRow { display: flex; gap: 8px; margin-top: 8px; }
   .attThumb { width: 44px; height: 44px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line-2); }
   .composer.drag { border-color: #4f7cff; box-shadow: 0 18px 50px rgba(0,0,0,.55), 0 0 0 3px rgba(79,124,255,.25); }
@@ -295,6 +302,12 @@
         </div>
         <div class="listScroll" id="projectList"></div>
       </div>
+    </div>
+
+    <div id="routeChip" class="routeChip" hidden>
+      <img id="routeChipIcon" alt="" hidden />
+      <span id="routeChipText"></span>
+      <button type="button" class="routeChipClear" id="routeChipClear" title="Clear suggestion">×</button>
     </div>
 
     <div class="composerWrap rise" data-poproot id="composerWrap">
@@ -370,6 +383,7 @@ const els = {
   projectBtn: $("projectBtn"), projectBtnLabel: $("projectBtnLabel"), projectBtnIcon: $("projectBtnIcon"),
   projectPop: $("projectPop"), projectSearch: $("projectSearch"), projectList: $("projectList"),
   prompt: $("prompt"), sendBtn: $("sendBtn"), attChips: $("attChips"), composer: $("composer"),
+  routeChip: $("routeChip"), routeChipIcon: $("routeChipIcon"), routeChipText: $("routeChipText"), routeChipClear: $("routeChipClear"),
   modeBtn: $("modeBtn"), modeBtnLabel: $("modeBtnLabel"), modePop: $("modePop"),
   modeWorktreeRow: $("modeWorktreeRow"), modeWorktreeCheck: $("modeWorktreeCheck"),
   botList: $("botList"), botListNote: $("botListNote"),
@@ -531,6 +545,7 @@ function cycleTarget(dir) {
   if (next.type === "project") { sel.mode = "worktree"; sel.projectId = next.id; }
   else if (next.type === "bot") { sel.mode = "bot"; sel.botId = next.id; }
   else { sel.mode = "floating"; }
+  clearRoute();
   persist();
   projActive = Math.max(0, filteredProjects().findIndex((p) => p.id === sel.projectId));
   renderProjectBtn(); renderProjectList(); renderModeBtn(); renderBotList();
@@ -623,11 +638,13 @@ function renderProjectList() {
   });
 }
 function selectProject(id, close) {
+  clearRoute();
   sel.mode = "worktree";
   sel.projectId = id; persist(); renderProjectBtn(); renderProjectList(); renderModeBtn();
   if (close) closePops(true);
 }
 function selectFloating() {
+  clearRoute();
   sel.mode = "floating"; persist();
   renderProjectBtn(); renderModeBtn(); renderProjectList(); renderBotList();
   closePops(true);
@@ -685,6 +702,7 @@ function renderBotList() {
     if (b.paused) { const bd = document.createElement("span"); bd.className = "badgePaused"; bd.textContent = "Paused"; row.appendChild(bd); }
     if (isSel) { const c = document.createElement("span"); c.className = "check"; c.innerHTML = CHECK; row.appendChild(c); }
     if (!b.paused) row.addEventListener("click", () => {
+      clearRoute();
       sel.mode = "bot"; sel.botId = b.id; persist(); renderModeBtn(); renderBotList(); closePops(true);
     });
     els.botList.appendChild(row);
@@ -692,6 +710,7 @@ function renderBotList() {
 }
 els.modeBtn.addEventListener("click", () => { renderBotList(); togglePop(els.modePop, null); });
 els.modeWorktreeRow.addEventListener("click", () => {
+  clearRoute();
   sel.mode = "worktree"; persist(); renderModeBtn(); renderBotList(); closePops(true);
 });
 
@@ -851,7 +870,7 @@ function syncSendBtn() {
   els.sendBtn.disabled = !ready;
   els.sendBtn.classList.toggle("ready", ready);
 }
-els.prompt.addEventListener("input", () => { autogrow(); syncSendBtn(); });
+els.prompt.addEventListener("input", () => { autogrow(); syncSendBtn(); scheduleClassify(); });
 els.prompt.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || e.isComposing) return;
   if (e.shiftKey && !e.metaKey && !e.ctrlKey) return; /* Shift+Enter = new line */
@@ -991,24 +1010,91 @@ async function loadWorktrees() {
 }
 
 /* ---------- dispatch ---------- */
+/* ---------- classifier routing (advisory; manual selection always wins) ---------- */
+let routeTarget = null;
+let lastClassification = null;
+let routeTimer = null;
+function clearRoute() {
+  routeTarget = null;
+  if (els.routeChip) els.routeChip.hidden = true;
+}
+function showRouteChip(data, low) {
+  els.routeChip.hidden = false;
+  els.routeChip.classList.toggle("low", low);
+  const icon = els.routeChipIcon;
+  if (data.icon) { icon.src = data.icon; icon.hidden = false; } else icon.hidden = true;
+  els.routeChipText.replaceChildren();
+  els.routeChipText.appendChild(document.createTextNode((data.label || "") + " · "));
+  const conf = document.createElement("span");
+  conf.className = "conf";
+  conf.textContent = Math.round((data.confidence || 0) * 100) + "%";
+  els.routeChipText.appendChild(conf);
+  if (low) els.routeChipText.appendChild(document.createTextNode(" — not sure"));
+}
+async function classifyRoute() {
+  const text = els.prompt.value.trim();
+  if (text.length < 3) { clearRoute(); return; }
+  try {
+    const res = await fetch("/api/route", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, hasAttachments: attachments.length > 0 }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return;
+    lastClassification = { value: data.suggestedValue || data.targetValue || null, text };
+    if (data.targetValue) {
+      routeTarget = { value: data.targetValue, label: data.label, confidence: data.confidence, cleanedPrompt: data.cleanedPrompt || text, text };
+      showRouteChip(data, false);
+    } else if (data.suggestedValue) {
+      routeTarget = null;
+      showRouteChip(data, true);
+    } else {
+      clearRoute();
+    }
+  } catch { /* silent fallback to manual selection */ }
+}
+function scheduleClassify() {
+  clearTimeout(routeTimer);
+  routeTimer = setTimeout(() => { void classifyRoute(); }, 300);
+}
+els.routeChipClear.addEventListener("click", () => { clearRoute(); els.prompt.focus(); });
+
 async function dispatch() {
-  const prompt = els.prompt.value.trim();
-  if (!prompt) { els.prompt.focus(); return; }
-  const body = { prompt, mode: sel.mode };
+  const rawText = els.prompt.value.trim();
+  if (!rawText) { els.prompt.focus(); return; }
+  if (!routeTarget || routeTarget.text !== rawText) await classifyRoute();
+  let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText;
+  if (routeTarget && routeTarget.text === rawText) {
+    const v = routeTarget.value;
+    if (v === "floating") effMode = "floating";
+    else if (v.startsWith("bot:")) { effMode = "bot"; effBotId = v.slice(4); }
+    else if (v.startsWith("project:")) { effMode = "worktree"; effProjectId = v.slice(8); }
+    effPrompt = routeTarget.cleanedPrompt || rawText;
+  }
+  if (lastClassification && lastClassification.text === rawText && lastClassification.value) {
+    const usedValue = effMode === "floating" ? "floating" : effMode === "bot" ? "bot:" + effBotId : "project:" + effProjectId;
+    if (usedValue !== lastClassification.value && effProjectId) {
+      void fetch("/api/route/correct", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: rawText, targetValue: usedValue, classifiedValue: lastClassification.value }),
+      }).catch(() => {});
+    }
+  }
+  const body = { prompt: effPrompt, mode: effMode };
   if (attachments.length) body.attachments = attachments.map((a) => ({ name: a.name, dataUrl: a.dataUrl }));
-  if (sel.mode === "bot") {
-    if (!sel.botId || !selectedBot()) {
+  if (effMode === "bot") {
+    if (!effBotId || !bots.some((b) => b.id === effBotId && !b.paused)) {
       banner("err", "Pick a bot first — tap the mode pill, bottom-left of the composer.");
       renderBotList(); togglePop(els.modePop, null); return;
     }
-    body.botId = sel.botId;
-    if (sel.projectId) body.projectId = sel.projectId;
-  } else if (sel.mode === "floating") {
+    body.botId = effBotId;
+    if (effProjectId) body.projectId = effProjectId;
+  } else if (effMode === "floating") {
     body.agent = sel.agentId || "";
     if (sel.modelId) { body.modelId = sel.modelId; body.effort = sel.effort || "default"; }
   } else {
-    if (!sel.projectId) { banner("err", "Pick a project first."); togglePop(els.projectPop, els.projectSearch); return; }
-    body.projectId = sel.projectId;
+    if (!effProjectId) { banner("err", "Pick a project first."); togglePop(els.projectPop, els.projectSearch); return; }
+    body.projectId = effProjectId;
     body.agent = sel.agentId || "";
     if (sel.modelId) { body.modelId = sel.modelId; body.effort = sel.effort || "default"; }
   }
@@ -1022,7 +1108,7 @@ async function dispatch() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
     jobs.unshift(data.job); renderJobs();
-    els.prompt.value = ""; attachments = []; renderAttChips(); autogrow(); syncSendBtn(); els.prompt.focus();
+    els.prompt.value = ""; attachments = []; renderAttChips(); clearRoute(); lastClassification = null; autogrow(); syncSendBtn(); els.prompt.focus();
     if (data.job.mode === "bot") banner("ok", "Handed to " + data.job.botName + " in its Home chat — replies land there. Type the next one.");
     else if (data.job.mode === "floating") banner("ok", "Opened in the floating window as “" + data.job.name + "” — staying here, type the next one.");
     else banner("ok", "Dispatched to " + data.job.projectName + " as “" + data.job.name + "” — staying here, type the next one.");

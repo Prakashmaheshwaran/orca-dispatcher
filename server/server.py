@@ -10,6 +10,7 @@ You stay on the page, clear the box, and dispatch the next one.
 Stdlib only. Run:  python3 server.py   then open http://127.0.0.1:4789
 """
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -18,6 +19,8 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +33,7 @@ STATE_FILE = BASE_DIR / "dispatches.json"
 DISPATCHER_FILE = BASE_DIR / "dispatcher.json"
 BOT_HOMES_FILE = BASE_DIR / "bot-homes.json"
 ATTACH_DIR = BASE_DIR / "attachments"
+ROUTE_EXAMPLES_FILE = BASE_DIR / "route-examples.json"
 ICONS_DIR = BASE_DIR / "icons"
 MASCOTS_DIR = ICONS_DIR / "mascots"
 HOST = os.environ.get("ORCA_DISPATCH_HOST", "127.0.0.1")
@@ -39,6 +43,17 @@ MAX_DISPATCH_BODY = 12 * 1024 * 1024
 MAX_ATTACHMENTS = 4
 MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024
 MAX_PROMPT = 8000
+ROUTER_PROVIDER = os.environ.get("ORCA_ROUTER_PROVIDER", "jev").strip().lower()
+ROUTER_MODEL = os.environ.get("ORCA_ROUTER_MODEL", "jev-1.14.0").strip()
+ROUTER_BASE_URL = os.environ.get("ORCA_ROUTER_BASE_URL", "").strip().rstrip("/")
+try:
+    ROUTER_TIMEOUT = float(os.environ.get("ORCA_ROUTER_TIMEOUT_SEC", "2.5"))
+except ValueError:
+    ROUTER_TIMEOUT = 2.5
+try:
+    ROUTER_THRESHOLD = min(1.0, max(0.0, float(os.environ.get("ORCA_ROUTER_MIN_CONFIDENCE", "0.6"))))
+except ValueError:
+    ROUTER_THRESHOLD = 0.6
 MODELS_CACHE_TTL = 600
 
 LOCK = threading.Lock()
@@ -189,6 +204,7 @@ def fetch_projects():
             "displayName": p.get("displayName") or p.get("id"),
             "icon": _project_icon(p),
             "badgeColor": p.get("badgeColor"),
+            "sourceRepoIds": p.get("sourceRepoIds") or [],
         }
         for p in rows
         if p.get("id")
@@ -334,6 +350,250 @@ def _close_seeded_shell(worktree_id, slug, keep_handle=None):
         if slug and t.get("title") != slug:
             continue
         run_orca(["terminal", "close", "--terminal", handle, "--tab", "--json"], timeout=30)
+
+
+_ROUTE_CACHE = {}
+_ROUTE_CATALOG_CACHE = {"ts": 0, "opts": []}
+_README_CACHE = {}
+
+
+def _repo_paths():
+    rc, parsed, out, err = run_orca(["repo", "list", "--json"], timeout=60)
+    if rc != 0 or not parsed:
+        return {}
+    return {r.get("id"): r.get("path") for r in (dig(parsed, "result", "repos") or []) if r.get("id") and r.get("path")}
+
+
+def _readme_desc(path):
+    if not path or path in _README_CACHE:
+        return _README_CACHE.get(path, "")
+    text = ""
+    for name in ("README.md", "readme.md", "README"):
+        try:
+            text = (Path(path) / name).read_text(encoding="utf-8", errors="ignore")
+            break
+        except OSError:
+            continue
+    lines = []
+    for line in text.splitlines():
+        s = re.sub(r"!\[.*?\]\(.*?\)", "", line)
+        s = re.sub(r"\[([^\]]+)\]\(.*?\)", r"\1", s)
+        s = s.strip(" #>*`_~-").strip()
+        if s and not s.startswith("<"):
+            lines.append(s)
+        if len(" ".join(lines)) > 300:
+            break
+    desc = " ".join(lines)[:300]
+    _README_CACHE[path] = desc
+    return desc
+
+
+def _route_catalog():
+    now = time.time()
+    if _ROUTE_CATALOG_CACHE["opts"] and now - _ROUTE_CATALOG_CACHE["ts"] < 60:
+        return _ROUTE_CATALOG_CACHE["opts"]
+    repos = _repo_paths()
+    opts = []
+    for p in fetch_projects():
+        path = None
+        for rid in p.get("sourceRepoIds") or []:
+            if repos.get(rid):
+                path = repos[rid]
+                break
+        opts.append({
+            "value": "project:" + p["id"],
+            "label": p["displayName"],
+            "desc": _readme_desc(path) or p["displayName"],
+            "icon": p.get("icon"),
+        })
+    for b in fetch_bots():
+        if b.get("paused"):
+            continue
+        opts.append({
+            "value": "bot:" + b["id"],
+            "label": b["name"],
+            "desc": (b.get("specialty") or b["name"])[:300],
+            "icon": b.get("icon"),
+        })
+    opts.append({"value": "floating", "label": "Floating window", "desc": "General chat in Orca's floating workspace, no project or bot", "icon": None})
+    _ROUTE_CATALOG_CACHE.update({"ts": now, "opts": opts})
+    return opts
+
+
+def _load_route_examples():
+    try:
+        data = json.loads(ROUTE_EXAMPLES_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _save_route_examples(examples):
+    try:
+        ROUTE_EXAMPLES_FILE.write_text(json.dumps(examples[-50:], indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _route_state(text, has_attachments, opts):
+    lines = ["Dispatch this task in Orca Dispatch. Pick the single best target."]
+    lines.append("Targets (value = label — what it is for):")
+    for o in opts:
+        lines.append("- %s = %s — %s" % (o["value"], o["label"], o["desc"]))
+    examples = _load_route_examples()
+    if examples:
+        lines.append("Past routing examples (user-corrected):")
+        for e in examples[-12:]:
+            lines.append("- %r -> %s" % (str(e.get("text", ""))[:120], e.get("targetValue", "")))
+    lines.append("Task: " + text)
+    if has_attachments:
+        lines.append("(The task includes attached image(s).)")
+    return "\n".join(lines)
+
+
+def _clean_prompt(text, opts):
+    t = text.strip()
+    labels = sorted({o["label"] for o in opts}, key=len, reverse=True)
+    for lab in labels:
+        patterns = (
+            r"^(send|route|dispatch|give|file|log|post|ask|tell)\s+(to\s+)?" + re.escape(lab) + r"\s*[:\-—]\s*",
+            r"^" + re.escape(lab) + r"\s*[:\-—]\s*",
+        )
+        for pat in patterns:
+            cleaned = re.sub(pat, "", t, count=1, flags=re.I)
+            if cleaned != t and cleaned.strip():
+                return cleaned.strip()
+    return t
+
+
+def _http_json(url, payload, headers):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=ROUTER_TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _classify_jev(text, has_attachments, opts):
+    key = (os.environ.get("TYPESAFE_API_KEY") or os.environ.get("ORCA_ROUTER_API_KEY") or "").strip()
+    if not key:
+        return None, "missing TYPESAFE_API_KEY"
+    base = ROUTER_BASE_URL or "https://api.typesafe.ai"
+    criteria = {o["value"]: ("%s — %s" % (o["label"], o["desc"]))[:300] for o in opts}
+    payload = {
+        "model": ROUTER_MODEL,
+        "state": _route_state(text, has_attachments, opts),
+        "questions": {
+            "route": {
+                "type": "choice",
+                "instructions": (
+                    "Which single target should receive this task? Projects are for code "
+                    "changes in a repo worktree; bots are named assistants for their "
+                    "specialty (status, logging, social, job search); Floating window "
+                    "is a general chat with no project or bot."
+                ),
+                "criteria": criteria,
+            }
+        },
+    }
+    data = _http_json(
+        base + "/v1/systemone", payload,
+        {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+    )
+    ans = ((data.get("answers") or {}).get("route") or {})
+    choice = ans.get("choice")
+    if choice not in criteria:
+        return None, "invalid choice from provider"
+    conf = ans.get("confidence")
+    if conf is None:
+        conf = (ans.get("probabilities") or {}).get(choice, 0)
+    return {"choice": choice, "confidence": float(conf), "model": data.get("model") or ROUTER_MODEL}, None
+
+
+def _classify_openai(text, has_attachments, opts):
+    defaults = {
+        "openai": ("https://api.openai.com/v1", os.environ.get("OPENAI_API_KEY") or os.environ.get("ORCA_ROUTER_API_KEY") or ""),
+        "openrouter": ("https://openrouter.ai/api/v1", os.environ.get("OPENROUTER_API_KEY") or os.environ.get("ORCA_ROUTER_API_KEY") or ""),
+        "ollama": ("http://127.0.0.1:11434/v1", "ollama"),
+    }
+    base, key = defaults.get(ROUTER_PROVIDER, ("", ""))
+    base = ROUTER_BASE_URL or base
+    if not base or not ROUTER_MODEL:
+        return None, "missing ROUTER_MODEL or base URL"
+    if not key:
+        return None, "missing API key for provider %s" % ROUTER_PROVIDER
+    values = [o["value"] for o in opts]
+    payload = {
+        "model": ROUTER_MODEL,
+        "messages": [
+            {"role": "system", "content": "You route tasks to exactly one target. Reply with JSON only: {\"target\":\"<one of the listed values>\",\"confidence\":0..1}"},
+            {"role": "user", "content": _route_state(text, has_attachments, opts)},
+        ],
+        "temperature": 0,
+    }
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    try:
+        data = _http_json(base + "/chat/completions", {**payload, "response_format": {"type": "json_object"}}, headers)
+    except urllib.error.HTTPError:
+        data = _http_json(base + "/chat/completions", payload, headers)
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except Exception:
+        return None, "no completion content"
+    cleaned = re.sub(r"^```(?:json)?|```$", "", str(content).strip(), flags=re.M).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        return None, "unparseable provider response"
+    choice = parsed.get("target")
+    if choice not in values:
+        return None, "invalid choice from provider"
+    try:
+        conf = float(parsed.get("confidence", 0))
+    except (TypeError, ValueError):
+        conf = 0.0
+    return {"choice": choice, "confidence": min(1.0, max(0.0, conf)), "model": ROUTER_MODEL}, None
+
+
+def classify_route(text, has_attachments=False):
+    base_out = {"targetValue": None, "suggestedValue": None, "label": None, "icon": None, "confidence": 0, "cleanedPrompt": text, "provider": ROUTER_PROVIDER}
+    if ROUTER_PROVIDER == "off" or not text.strip():
+        base_out["reason"] = "off"
+        return base_out
+    opts = _route_catalog()
+    h = hashlib.sha256(("%s|%s|%s|%s|%d" % (ROUTER_PROVIDER, ROUTER_MODEL, text, has_attachments, len(_load_route_examples()))).encode("utf-8")).hexdigest()
+    hit = _ROUTE_CACHE.get(h)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    try:
+        if ROUTER_PROVIDER == "jev":
+            result, err = _classify_jev(text, has_attachments, opts)
+        elif ROUTER_PROVIDER in ("openai", "openrouter", "ollama"):
+            result, err = _classify_openai(text, has_attachments, opts)
+        else:
+            result, err = None, "unknown provider %s" % ROUTER_PROVIDER
+    except Exception as exc:
+        result, err = None, "provider error: %s" % exc
+    if not result:
+        base_out["reason"] = "unavailable"
+        base_out["detail"] = str(err)[:160]
+        return base_out
+    opt = next((o for o in opts if o["value"] == result["choice"]), None)
+    conf = round(float(result["confidence"]), 3)
+    out = {
+        "targetValue": result["choice"] if conf >= ROUTER_THRESHOLD else None,
+        "suggestedValue": result["choice"],
+        "label": opt["label"] if opt else result["choice"],
+        "icon": opt.get("icon") if opt else None,
+        "confidence": conf,
+        "cleanedPrompt": _clean_prompt(text, opts),
+        "provider": ROUTER_PROVIDER,
+        "model": result.get("model") or ROUTER_MODEL,
+    }
+    if conf < ROUTER_THRESHOLD:
+        out["reason"] = "low_confidence"
+    _ROUTE_CACHE[h] = (time.time(), out)
+    return out
 
 
 def do_worktree_dispatch(job, agent_prompt):
@@ -831,6 +1091,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_dispatch()
             elif path == "/api/open":
                 self.handle_open()
+            elif path == "/api/route":
+                self.handle_route()
+            elif path == "/api/route/correct":
+                self.handle_route_correct()
             else:
                 self.send_json(404, {"error": "not found: %s" % path})
         except Exception as exc:
@@ -976,6 +1240,47 @@ class Handler(BaseHTTPRequestHandler):
         else:
             threading.Thread(target=do_bot_dispatch, args=(job, bot_body), daemon=True).start()
         self.send_json(202, {"job": job})
+
+    def handle_route(self):
+        try:
+            body = self.read_json_body()
+        except ValueError as exc:
+            self.send_json(400, {"error": "bad JSON body: %s" % exc})
+            return
+        text = str(body.get("text") or "").strip()[:4000]
+        if len(text) < 3:
+            self.send_json(200, {"targetValue": None, "suggestedValue": None, "confidence": 0, "reason": "too_short"})
+            return
+        try:
+            result = classify_route(text, bool(body.get("hasAttachments")))
+        except Exception as exc:
+            print("route classify failed: %s" % exc, flush=True)
+            result = {"targetValue": None, "suggestedValue": None, "label": None, "confidence": 0, "reason": "unavailable"}
+        self.send_json(200, result)
+
+    def handle_route_correct(self):
+        try:
+            body = self.read_json_body()
+        except ValueError as exc:
+            self.send_json(400, {"error": "bad JSON body: %s" % exc})
+            return
+        text = str(body.get("text") or "").strip()[:400]
+        target = str(body.get("targetValue") or "")
+        if not text or not target:
+            self.send_json(400, {"error": "text and targetValue are required"})
+            return
+        try:
+            values = {o["value"] for o in _route_catalog()}
+        except Exception as exc:
+            self.send_json(500, {"error": "catalog unavailable: %s" % exc})
+            return
+        if target not in values:
+            self.send_json(400, {"error": "unknown target: %s" % target})
+            return
+        examples = [e for e in _load_route_examples() if not (e.get("text") == text and e.get("targetValue") == target)]
+        examples.append({"text": text, "targetValue": target})
+        _save_route_examples(examples)
+        self.send_json(200, {"ok": True, "examples": len(examples[-50:])})
 
     def handle_open(self):
         try:

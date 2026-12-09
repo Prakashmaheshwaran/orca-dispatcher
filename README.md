@@ -111,6 +111,27 @@ python3 server/server.py
 - Attachments you paste are stored under `server/attachments/` on your
   machine and referenced by path in the agent prompt.
 
+## Classifier routing (optional, Jev)
+
+With a TypeSafe API key configured, typing a task suggests its target —
+project, bot, or floating window — in a chip above the composer, and
+dispatch follows the chip (manual cycling/picking always overrides and
+teaches it via logged corrections in `route-examples.json`).
+
+```sh
+launchctl setenv TYPESAFE_API_KEY <your-key>
+launchctl kickstart -k gui/$(id -u)/local.orca-dispatch.server
+```
+
+Config (server env, all optional): `ORCA_ROUTER_PROVIDER`
+(`jev`|`openai`|`openrouter`|`ollama`|`off`, default `jev`),
+`ORCA_ROUTER_MODEL` (default `jev-1.14.0`), `ORCA_ROUTER_BASE_URL`,
+`ORCA_ROUTER_MIN_CONFIDENCE` (default `0.6`),
+`ORCA_ROUTER_TIMEOUT_SEC` (default `2.5`). Without a key the router
+reports unavailable and both UIs fall back to manual selection silently.
+Your task text is sent to the provider for classification; set
+`ORCA_ROUTER_PROVIDER=off` to disable.
+
 ## Develop
 
 ```sh
