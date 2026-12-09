@@ -88,3 +88,45 @@ test('router config round-trips through settings and the encrypted secret', asyn
     else process.env.TYPESAFE_API_KEY = prevKey
   }
 })
+
+test('LLM provider returns a generative cleaned prompt', async () => {
+  const originalFetch = globalThis.fetch
+  const prevProvider = process.env.ORCA_ROUTER_PROVIDER
+  const prevOpenAi = process.env.OPENAI_API_KEY
+  delete process.env.ORCA_ROUTER_PROVIDER
+  delete process.env.OPENAI_API_KEY
+  ;(globalThis as any).fetch = async (url: string) => {
+    if (!String(url).includes('/chat/completions')) return new Response('{}', { status: 404 })
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                target: 'bot:833aef39-4bc9-46d7-90e4-3e9d42451a1b',
+                confidence: 0.9,
+                cleanedPrompt: 'hello'
+              })
+            }
+          }
+        ]
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    )
+  }
+  try {
+    const worker = await mountWorker(main, {
+      host: mockHost({ settings: { routerProvider: 'openai', routerModel: 'gpt-4o-mini' }, secrets: { routerApiKey: 'sk-openai-test' } })
+    })
+    const out: any = await worker.request('route.classify', { text: 'say hello to the egg guy' })
+    assert.equal(out.cleanedPrompt, 'hello')
+    assert.equal(out.targetValue, 'bot:833aef39-4bc9-46d7-90e4-3e9d42451a1b')
+    await worker.deactivate()
+  } finally {
+    ;(globalThis as any).fetch = originalFetch
+    if (prevProvider === undefined) delete process.env.ORCA_ROUTER_PROVIDER
+    else process.env.ORCA_ROUTER_PROVIDER = prevProvider
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY
+    else process.env.OPENAI_API_KEY = prevOpenAi
+  }
+})

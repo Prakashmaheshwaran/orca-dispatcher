@@ -885,7 +885,7 @@ async function fetchJson(url: string, payload: unknown, headers: Record<string, 
   }
 }
 
-async function classifyJev(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi, cfg: RouterConfig): Promise<{ choice: string; confidence: number; model?: string } | null> {
+async function classifyJev(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi, cfg: RouterConfig): Promise<{ choice: string; confidence: number; model?: string; cleanedPrompt?: string } | null> {
   const key = cfg.key
   if (!key) throw new Error('missing API key for provider jev')
   const base = cfg.baseUrl || PROVIDER_DEFAULTS.jev.base
@@ -908,7 +908,7 @@ async function classifyJev(text: string, hasAtt: boolean, opts: { value: string;
   return { choice: ans.choice, confidence: Number(conf), model: data.model || cfg.model }
 }
 
-async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi, cfg: RouterConfig): Promise<{ choice: string; confidence: number; model?: string } | null> {
+async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi, cfg: RouterConfig): Promise<{ choice: string; confidence: number; model?: string; cleanedPrompt?: string } | null> {
   const provider = cfg.provider
   const base = cfg.baseUrl || PROVIDER_DEFAULTS[provider]?.base || ''
   const key = cfg.key
@@ -919,7 +919,7 @@ async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: stri
   const payload: AnyRec = {
     model,
     messages: [
-      { role: 'system', content: 'You route tasks to exactly one target. Reply with JSON only: {"target":"<one of the listed values>","confidence":0..1}' },
+      { role: 'system', content: 'You route tasks to exactly one target and clean the instruction. Reply with JSON only: {"target":"<one of the listed values>","confidence":0..1,"cleanedPrompt":"<task text with only the routing/addressing preamble removed; keep all other wording verbatim; a greeting addressed to the target becomes just the greeting, e.g. say hi to Mr Eggbot -> hi; ask Pocket Log to log my lunch -> log my lunch; dispatch a floating session to plan my day -> plan my day>"}. Never add content that was not implied by the original.' },
       { role: 'user', content: await routeState(orca, text, hasAtt, opts) }
     ],
     temperature: 0
@@ -937,7 +937,22 @@ async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: stri
   const parsed = JSON.parse(cleaned)
   if (!values.includes(parsed.target)) throw new Error('invalid choice from provider')
   const conf = parseFloat(parsed.confidence)
-  return { choice: parsed.target, confidence: Number.isFinite(conf) ? Math.min(1, Math.max(0, conf)) : 0, model }
+  const cp = typeof parsed.cleanedPrompt === 'string' ? parsed.cleanedPrompt.trim() : ''
+  return { choice: parsed.target, confidence: Number.isFinite(conf) ? Math.min(1, Math.max(0, conf)) : 0, model, cleanedPrompt: cp || undefined }
+}
+
+function rewriteOk(original: string, cleaned: unknown): boolean {
+  if (typeof cleaned !== 'string') return false
+  const c = cleaned.trim()
+  if (!c || c.length > original.trim().length + 30) return false
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ')
+  const greetings = ['hi', 'hello', 'hey', 'say hi', 'say hello', 'say hey']
+  if (greetings.includes(norm(c).trim().replace(/\s+/g, ' '))) return true
+  const origTokens = new Set(norm(original).split(/\s+/).filter(Boolean))
+  const toks = norm(c).split(/\s+/).filter(Boolean)
+  if (!toks.length) return false
+  const hits = toks.filter((t) => origTokens.has(t)).length
+  return hits / toks.length >= 0.5
 }
 
 async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean): Promise<any> {
@@ -975,7 +990,7 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
     label: opt ? opt.label : result.choice,
     icon: opt ? opt.icon : null,
     confidence: conf,
-    cleanedPrompt: cleanPrompt(text, opts),
+    cleanedPrompt: rewriteOk(text, result.cleanedPrompt) ? String(result.cleanedPrompt).trim() : cleanPrompt(text, opts),
     provider,
     model: result.model || cfg.model
   }
