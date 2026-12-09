@@ -5,7 +5,7 @@
   "owner": "prakashmaheshwaran",
   "plugins": [
     {
-      "id": "prakashmaheshwaran.orca-dispatch-panel",
+      "id": "prakashmaheshwaran.dispatcher",
       "source": {
         "kind": "git",
         "url": "https://github.com/Prakashmaheshwaran/orca-dispatcher.git",
@@ -14,9 +14,9 @@
       "description": "Dispatch tasks to Orca projects and bots from a native panel — paste screenshots, cycle targets with Ctrl+E, model/reasoning picking, floating-window chats.",
       "releases": [
         {
-          "version": "0.1.0",
-          "commit": "11083e0cabb123946ee818f32275cc8cbe727b32",
-          "contentHash": "2fed99121de7c0757c81f0a17ea4f7a65d0d9b2e1cb6d7384b71e4dd63fe6b69",
+          "version": "0.2.0",
+          "commit": "bcfcfd9e931c3b7b85955692ea7a52e238d73c2f",
+          "contentHash": "41937a7e909bddbef945fa53a72e2d642c4729e564d2cfa1a589c4ecedb17fe1",
           "execution": "trusted-worker",
           "minimumOrca": "1.4.291",
           "name": "Dispatcher",
