@@ -595,17 +595,34 @@
         saveSel()
         renderModeSeg()
         if (routeMode === 'manual') clearRoute()
-        else scheduleClassify()
+        else { renderAutoSummary(); scheduleClassify() }
       }
       function renderModeSeg() {
         $('modeManualBtn').classList.toggle('active', routeMode === 'manual')
         $('modeAutoBtn').classList.toggle('active', routeMode === 'auto')
         $('modelDetails').classList.toggle('locked', routeMode === 'auto')
         $('classifierDetails').style.display = routeMode === 'auto' ? '' : 'none'
+        $('targetRow').style.display = routeMode === 'auto' ? 'none' : ''
+        $('modelDetails').style.display = routeMode === 'auto' ? 'none' : ''
       }
       function clearRoute() {
         routeTarget = null
         $('routeChip').hidden = true
+        renderAutoSummary()
+      }
+      function renderAutoSummary() {
+        if (routeMode !== 'auto') return
+        const el = $('summaryLine')
+        if (routeTarget) {
+          const v = routeTarget.value
+          if (v === 'floating') el.textContent = 'Floating window — general chat, no project'
+          else if (v.startsWith('bot:')) el.textContent = 'Bot · ' + (routeTarget.label || 'bot') + ' — replies land in its Home chat'
+          else el.textContent = 'Project · ' + (routeTarget.label || 'project')
+        } else {
+          const s = selectedTarget()
+          const fb = !s ? 'no target' : s.type === 'bot' ? 'Bot · ' + s.bot.name : s.type === 'floating' ? 'Floating window' : s.project.displayName
+          el.textContent = 'Auto route — start typing to classify (fallback: ' + fb + ')'
+        }
       }
       function showRouteChip(data, low) {
         const chip = $('routeChip')
@@ -621,6 +638,7 @@
         conf.textContent = Math.round((data.confidence || 0) * 100) + '%'
         textEl.appendChild(conf)
         if (low) textEl.appendChild(document.createTextNode(' — not sure'))
+        renderAutoSummary()
       }
       async function classifyRoute() {
         const text = $('prompt').value.trim()

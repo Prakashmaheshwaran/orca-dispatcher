@@ -64,6 +64,11 @@ itself.
 |---|---|---|---|
 | Orca panel | `⏎` in the box, or the Dispatch button | `⇧⏎` | `‹`/`›` buttons, or global `Ctrl+E` (`⇧` reverses) |
 
+- **Manual vs Auto route:** in Manual you pick target, agent, and model
+  (the Classifier section is hidden). In Auto route the manual selectors
+  hide instead — the classifier picks the target (chip shows it with
+  confidence) and dispatch uses your default harness + default model.
+  Any manual pick or `Ctrl+E` cycle switches back to Manual.
 - Bot dispatches prefer a normal Home-chat message (inline replies); until
   a bot's Home session is learned, they fall back to a Home handoff and
   learn from its reply. Learned mappings live in plugin storage.
