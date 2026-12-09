@@ -462,7 +462,9 @@
         const m = curModel()
         if (!m || (effort !== 'default' && !m.efforts.some((e) => e.value === effort))) effort = 'default'
         saveSel()
+        $('modelFilter').value = m ? m.label : 'Agent default'
         renderModels()
+        $('modelDetails').open = false
       }
       async function loadModels(agent) {
         if (!agent) { models = []; renderModels(); return }
@@ -594,7 +596,7 @@
         routeMode = mode === 'auto' ? 'auto' : 'manual'
         saveSel()
         renderModeSeg()
-        if (routeMode === 'manual') clearRoute()
+        if (routeMode === 'manual') { clearRoute(); renderTarget() }
         else { renderAutoSummary(); scheduleClassify() }
       }
       function renderModeSeg() {
