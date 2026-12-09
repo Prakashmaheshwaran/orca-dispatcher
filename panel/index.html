@@ -601,6 +601,7 @@
         $('modeManualBtn').classList.toggle('active', routeMode === 'manual')
         $('modeAutoBtn').classList.toggle('active', routeMode === 'auto')
         $('modelDetails').classList.toggle('locked', routeMode === 'auto')
+        $('classifierDetails').style.display = routeMode === 'auto' ? '' : 'none'
       }
       function clearRoute() {
         routeTarget = null
