@@ -1,0 +1,55 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-dispatch-panel",
+  "name": "Dispatcher",
+  "version": "0.1.0",
+  "description": "Dispatch tasks to Orca projects and bots from a native panel (backed by the local dispatch server included in this repo).",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "orca-dispatch-panel",
+        "title": "Dispatcher",
+        "icon": "rocket",
+        "entry": "panel/index.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "commands": [
+      {
+        "id": "dispatch.cycleNext",
+        "title": "Orca Dispatch: next target",
+        "when": "global"
+      },
+      {
+        "id": "dispatch.cyclePrev",
+        "title": "Orca Dispatch: previous target",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "dispatch.cycleNext",
+        "key": "Ctrl+E",
+        "when": "global"
+      },
+      {
+        "command": "dispatch.cyclePrev",
+        "key": "Ctrl+Shift+E",
+        "when": "global"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

@@ -1,0 +1,627 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      * { box-sizing: border-box; }
+      html, body { height: 100%; }
+      body {
+        margin: 0; padding: 14px;
+        font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+        color: var(--orca-foreground, #f2f2f4);
+        background: var(--orca-background, #050506);
+      }
+      button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+      input, select, textarea {
+        font: inherit; color: inherit; width: 100%;
+        background: color-mix(in srgb, currentColor 7%, transparent);
+        border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+        border-radius: 10px; padding: 8px 10px;
+      }
+      input:focus, select:focus, textarea:focus { outline: 2px solid rgba(79,124,255,.35); border-color: #4f7cff; }
+      .muted { color: color-mix(in srgb, currentColor 55%, transparent); }
+      .xs { font-size: 11.5px; }
+      .head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+      .head h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+      .iconBtn { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center; opacity: .75; flex: none; }
+      .iconBtn:hover { background: color-mix(in srgb, currentColor 10%, transparent); opacity: 1; }
+      .iconBtn:disabled { opacity: .3; cursor: default; }
+      .targetRow { display: flex; gap: 6px; align-items: center; position: relative; }
+      .iconSlot {
+        position: relative; width: 32px; height: 32px; flex: none; border-radius: 8px; overflow: hidden;
+        background: color-mix(in srgb, currentColor 9%, transparent);
+        display: grid; place-items: center; font-size: 11px; font-weight: 700;
+      }
+      .iconSlot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+      .targetBtn {
+        flex: 1; display: flex; justify-content: space-between; align-items: center; gap: 8px; text-align: left;
+        padding: 9px 12px; border-radius: 10px; font-weight: 500;
+        border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+        background: color-mix(in srgb, currentColor 7%, transparent);
+        white-space: nowrap; overflow: hidden;
+      }
+      .targetBtn span { overflow: hidden; text-overflow: ellipsis; }
+      .browsePop {
+        position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 50; display: none;
+        background: #1c1d21; border: 1px solid #2e2f36; border-radius: 14px;
+        box-shadow: 0 18px 48px rgba(0,0,0,.55); padding: 8px; color: #ececf1;
+      }
+      .browsePop.open { display: block; }
+      .browsePop input { background: #101013; border-color: #2c2c33; margin-bottom: 6px; }
+      .pickList { max-height: 260px; overflow-y: auto; }
+      .pickRow { display: flex; gap: 9px; align-items: center; width: 100%; padding: 7px 8px; border-radius: 8px; text-align: left; }
+      .pickRow:hover { background: rgba(255,255,255,.08); }
+      .pickRow.current { background: rgba(255,255,255,.12); }
+      .pickRow:disabled { opacity: .4; cursor: default; }
+      .miniIcon { position: relative; width: 22px; height: 22px; flex: none; border-radius: 6px; overflow: hidden; background: rgba(255,255,255,.09); display: grid; place-items: center; font-size: 9px; font-weight: 700; }
+      .miniIcon img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+      .pickLabel { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .summary { margin: 8px 0 2px; }
+      details { margin-top: 10px; }
+      details summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+      details summary .muted { font-weight: 400; margin-left: 8px; }
+      .colGap { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+      .fieldLabel { display: block; font-size: 12px; color: color-mix(in srgb, currentColor 60%, transparent); margin-bottom: 4px; }
+      .modelList { max-height: 170px; overflow-y: auto; border: 1px solid color-mix(in srgb, currentColor 14%, transparent); border-radius: 10px; padding: 4px; }
+      .composer {
+        margin-top: 12px; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 16px; padding: 12px;
+        background: color-mix(in srgb, currentColor 5%, transparent);
+      }
+      .composer.drag { border-color: #4f7cff; box-shadow: 0 0 0 3px rgba(79,124,255,.25); }
+      .composer textarea { resize: vertical; min-height: 76px; }
+      .hintRow { text-align: right; margin-top: 6px; }
+      .attChips { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+      .attChips:empty { display: none; }
+      .attChip { position: relative; flex: none; }
+      .attChip img { width: 56px; height: 56px; object-fit: cover; border-radius: 10px; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); display: block; }
+      .attRemove {
+        position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%;
+        background: #26262c; color: #fff; font-size: 11px; line-height: 1; display: grid; place-items: center; border: 1px solid #3a3a41;
+      }
+      .errorBox {
+        display: none; margin-top: 10px; background: #2b1212; border: 1px solid #5f2626; color: #ffc9c9;
+        border-radius: 10px; padding: 9px 11px; font-size: 12.5px;
+      }
+      .errorBox.show { display: block; }
+      .dispatchBtn {
+        width: 100%; margin-top: 10px; padding: 11px; border-radius: 12px;
+        background: #2f7d3a; color: #fff; font-weight: 600; font-size: 14px;
+      }
+      .dispatchBtn:hover:not(:disabled) { background: #359146; }
+      .dispatchBtn:disabled { opacity: .45; cursor: default; }
+      .jobsHead { display: flex; justify-content: space-between; align-items: center; margin: 18px 0 6px; }
+      .jobsHead h2 { font-size: 11px; letter-spacing: .08em; margin: 0; color: color-mix(in srgb, currentColor 55%, transparent); }
+      .countBadge { font-size: 11px; background: color-mix(in srgb, currentColor 12%, transparent); border-radius: 999px; padding: 2px 9px; }
+      .jobRow { display: flex; gap: 10px; width: 100%; text-align: left; padding: 8px 6px; border-radius: 10px; align-items: flex-start; }
+      .jobRow:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+      .jobTitle { font-size: 13px; word-break: break-all; }
+      .jobMeta { font-size: 11.5px; margin-top: 2px; color: color-mix(in srgb, currentColor 55%, transparent); }
+      .foot { margin-top: 14px; }
+    </style>
+  </head>
+  <body>
+    <div class="head">
+      <h1>Dispatcher</h1>
+      <button class="iconBtn" id="refreshBtn" title="Refresh" aria-label="Refresh">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15.36-6.36L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15.36 6.36L3 16"/><path d="M3 21v-5h5"/></svg>
+      </button>
+    </div>
+
+    <div class="targetRow" id="targetRow">
+      <span class="iconSlot" id="targetIcon"></span>
+      <button class="iconBtn" id="prevBtn" title="Previous target" aria-label="Previous target">‹</button>
+      <button class="targetBtn" id="targetBtn" title="Browse targets"><span id="targetName">Choose a target</span><span aria-hidden="true">⌄</span></button>
+      <button class="iconBtn" id="nextBtn" title="Next target" aria-label="Next target">›</button>
+      <div class="browsePop" id="browsePop">
+        <input id="targetFilter" type="search" placeholder="Filter projects and bots…" />
+        <div class="pickList" id="browseList"></div>
+      </div>
+    </div>
+    <div class="summary muted xs" id="summaryLine"></div>
+
+    <details id="modelDetails">
+      <summary>Model &amp; reasoning <span class="muted xs" id="modelSummary">Agent default</span></summary>
+      <div class="colGap">
+        <div id="agentRow" style="display:none">
+          <label class="fieldLabel" for="agentSelect">Agent</label>
+          <select id="agentSelect"></select>
+        </div>
+        <div>
+          <label class="fieldLabel" for="modelFilter">Model</label>
+          <input id="modelFilter" type="search" placeholder="Filter models… (e.g. muse)" />
+        </div>
+        <div class="modelList" id="modelList"></div>
+        <div id="reasonRow" style="display:none">
+          <label class="fieldLabel" for="reasonSelect">Reasoning</label>
+          <select id="reasonSelect"></select>
+        </div>
+      </div>
+    </details>
+
+    <div class="composer" id="composer">
+      <div class="attChips" id="attChips"></div>
+      <textarea id="prompt" rows="4" placeholder="Describe the task… (⌘V paste images)"></textarea>
+      <div class="hintRow muted xs">⏎ dispatch · ⇧⏎ new line</div>
+    </div>
+    <div class="errorBox" id="errorBox"></div>
+    <button class="dispatchBtn" id="dispatchBtn" disabled>Dispatch</button>
+
+    <div class="jobsHead"><h2>DISPATCHED</h2><span class="countBadge" id="jobCount">0</span></div>
+    <div id="jobsList"></div>
+    <div class="foot muted xs">Bot replies land in the bot's Home chat; press a dispatched item to open it.</div>
+
+    <script>
+      const $ = (id) => document.getElementById(id)
+      const SVG_LAYERS = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>'
+      const MASCOT_EMOJI = { A: '🐧', N: '🐧', M: '🪼', E: '🦫' }
+
+      let projects = [], bots = [], agents = [], models = [], jobs = []
+      let sel = { mode: 'worktree', projectId: '', botId: '' }
+      let agentId = '', modelId = '', effort = 'default'
+      let attachments = [], busy = false
+
+      function initials(name) {
+        return String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?'
+      }
+      function monogram(name) {
+        const parts = String(name || '?').split(/[^a-zA-Z0-9]+/).filter(Boolean)
+        if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase()
+        const w = parts[0] || '?'
+        return (w[0] + (/[0-9]/.test(w[1] || '') ? w[1] : '')).toUpperCase()
+      }
+      function projectAsset(p) {
+        if (!p.icon) return null
+        return p.icon.includes('voxta') ? '../assets/projects/voxta.png' : '../assets/projects/user.png'
+      }
+      function botAsset(b) {
+        return b.avatarCode ? '../assets/mascots/' + b.avatarCode + '.webp' : null
+      }
+      function selectedTarget() {
+        if (sel.mode === 'floating') return { type: 'floating' }
+        if (sel.mode === 'bot') {
+          const bot = bots.find((b) => b.id === sel.botId)
+          return bot ? { type: 'bot', bot } : null
+        }
+        const p = projects.find((x) => x.id === sel.projectId) || projects[0]
+        return p ? { type: 'project', project: p } : null
+      }
+      function targetListAll() {
+        const list = []
+        projects.forEach((p) => list.push({ value: 'project:' + p.id, label: p.displayName, kind: 'project', ref: p }))
+        bots.filter((b) => !b.paused).forEach((b) => list.push({ value: 'bot:' + b.id, label: 'Bot · ' + b.name, kind: 'bot', ref: b }))
+        bots.filter((b) => b.paused).forEach((b) => list.push({ value: 'bot:' + b.id, label: 'Bot · ' + b.name + ' (paused)', kind: 'bot', ref: b, disabled: true }))
+        list.push({ value: 'floating', label: 'Floating window', kind: 'floating', ref: null })
+        return list
+      }
+      function cycleTarget(dir) {
+        const list = targetListAll().filter((t) => !t.disabled)
+        if (!list.length) return
+        const curVal = sel.mode === 'bot' ? 'bot:' + sel.botId : sel.mode === 'floating' ? 'floating' : 'project:' + sel.projectId
+        let cur = list.findIndex((t) => t.value === curVal)
+        if (cur < 0) cur = 0
+        applyTargetValue(list[(cur + dir + list.length) % list.length].value)
+      }
+      function applyTargetValue(v) {
+        if (v === 'floating') sel = { ...sel, mode: 'floating' }
+        else if (v.startsWith('bot:')) sel = { ...sel, mode: 'bot', botId: v.slice(4) }
+        else if (v.startsWith('project:')) sel = { ...sel, mode: 'worktree', projectId: v.slice(8) }
+        saveSel()
+        renderTarget()
+      }
+      async function saveSel() {
+        try { await orca.storage.set('od.selection', { ...sel, agentId, modelId, effort }) } catch {}
+      }
+      async function loadSel() {
+        try {
+          const v = await orca.storage.get('od.selection')
+          if (v && typeof v === 'object') {
+            if (['worktree', 'bot', 'floating'].includes(v.mode)) sel.mode = v.mode
+            if (typeof v.projectId === 'string') sel.projectId = v.projectId
+            if (typeof v.botId === 'string') sel.botId = v.botId
+            if (typeof v.agentId === 'string') agentId = v.agentId
+            if (typeof v.modelId === 'string') modelId = v.modelId
+            if (typeof v.effort === 'string') effort = v.effort
+          }
+        } catch {}
+      }
+      function setError(text) {
+        const box = $('errorBox')
+        box.textContent = text || ''
+        box.classList.toggle('show', !!text)
+      }
+      function iconSlotFor(kind, ref) {
+        const slot = document.createElement('span')
+        slot.className = 'iconSlot'
+        const fb = document.createElement('span')
+        if (kind === 'floating') { fb.innerHTML = SVG_LAYERS; slot.appendChild(fb); return slot }
+        if (kind === 'bot') {
+          const code = ref.avatarCode
+          fb.textContent = (code && MASCOT_EMOJI[code[0]]) || initials(ref.name)
+          slot.appendChild(fb)
+          const asset = botAsset(ref)
+          if (asset) {
+            const img = document.createElement('img')
+            img.src = asset; img.alt = ''
+            img.onerror = () => img.remove()
+            slot.appendChild(img)
+          }
+          return slot
+        }
+        if (ref.icon) {
+          fb.textContent = monogram(ref.displayName)
+          if (ref.badgeColor) fb.style.color = '#fff'
+          slot.appendChild(fb)
+          const img = document.createElement('img')
+          img.src = projectAsset(ref); img.alt = ''
+          img.onerror = () => img.remove()
+          slot.appendChild(img)
+        } else {
+          fb.textContent = monogram(ref.displayName)
+          slot.appendChild(fb)
+        }
+        return slot
+      }
+      function miniIconFor(kind, ref) {
+        const slot = document.createElement('span')
+        slot.className = 'miniIcon'
+        if (kind === 'floating') { slot.innerHTML = SVG_LAYERS; return slot }
+        if (kind === 'bot') {
+          slot.textContent = (ref.avatarCode && MASCOT_EMOJI[ref.avatarCode[0]]) || initials(ref.name)
+          const asset = botAsset(ref)
+          if (asset) {
+            const img = document.createElement('img'); img.src = asset; img.alt = ''
+            img.onerror = () => img.remove()
+            slot.appendChild(img)
+          }
+          return slot
+        }
+        slot.textContent = monogram(ref.displayName)
+        if (ref.icon) {
+          const img = document.createElement('img'); img.src = projectAsset(ref); img.alt = ''
+          img.onerror = () => img.remove()
+          slot.appendChild(img)
+        }
+        return slot
+      }
+      function renderTarget() {
+        const s = selectedTarget()
+        const slot = $('targetIcon')
+        slot.replaceChildren()
+        if (!s) {
+          slot.textContent = '?'
+          $('targetName').textContent = 'Choose a target'
+          $('summaryLine').textContent = ''
+          return
+        }
+        if (s.type === 'floating') {
+          slot.innerHTML = SVG_LAYERS
+          $('targetName').textContent = 'Floating window'
+          $('summaryLine').textContent = 'Floating window — general chat, no project'
+        } else if (s.type === 'bot') {
+          slot.appendChild(iconSlotFor('bot', s.bot))
+          $('targetName').textContent = s.bot.name
+          $('summaryLine').textContent = 'Bot · ' + s.bot.name + ' — replies land in its Home chat'
+        } else {
+          slot.appendChild(iconSlotFor('project', s.project))
+          $('targetName').textContent = s.project.displayName
+          $('summaryLine').textContent = 'Project · ' + s.project.displayName
+        }
+        const isBot = s.type === 'bot'
+        $('modelDetails').style.display = isBot ? 'none' : ''
+        syncDispatchBtn()
+      }
+      function renderBrowse() {
+        const q = $('targetFilter').value.trim().toLowerCase()
+        const list = $('browseList')
+        list.replaceChildren()
+        const curVal = sel.mode === 'bot' ? 'bot:' + sel.botId : sel.mode === 'floating' ? 'floating' : 'project:' + sel.projectId
+        targetListAll()
+          .filter((t) => !q || t.label.toLowerCase().includes(q))
+          .forEach((t) => {
+            const row = document.createElement('button')
+            row.className = 'pickRow' + (t.value === curVal ? ' current' : '')
+            row.disabled = !!t.disabled
+            row.appendChild(miniIconFor(t.kind, t.ref))
+            const label = document.createElement('span')
+            label.className = 'pickLabel'
+            label.textContent = t.label
+            row.appendChild(label)
+            if (t.value === curVal) {
+              const c = document.createElement('span'); c.textContent = '✓'; row.appendChild(c)
+            }
+            row.addEventListener('click', () => {
+              applyTargetValue(t.value)
+              closeBrowse()
+            })
+            list.appendChild(row)
+          })
+      }
+      function closeBrowse() { $('browsePop').classList.remove('open') }
+      function curModel() { return models.find((m) => m.id === modelId) || null }
+      function modelSummary() {
+        const m = curModel()
+        if (!m) return 'Agent default'
+        const short = m.label.split('/').map((s) => s.trim()).pop() || m.label
+        return short + (effort !== 'default' ? ' · ' + effort : '')
+      }
+      function renderModels() {
+        const list = $('modelList')
+        list.replaceChildren()
+        const q = $('modelFilter').value.trim().toLowerCase()
+        const mkRow = (title, current, disabled, onPress) => {
+          const row = document.createElement('button')
+          row.className = 'pickRow' + (current ? ' current' : '')
+          row.disabled = disabled
+          const label = document.createElement('span')
+          label.className = 'pickLabel'
+          label.textContent = title
+          row.appendChild(label)
+          if (current) { const c = document.createElement('span'); c.textContent = '✓'; row.appendChild(c) }
+          row.addEventListener('click', onPress)
+          return row
+        }
+        list.appendChild(mkRow('Agent default', modelId === '', sel.mode === 'bot', () => selectModel('')))
+        models
+          .filter((m) => !q || m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q))
+          .forEach((m) => list.appendChild(mkRow(m.label, m.id === modelId, sel.mode === 'bot', () => selectModel(m.id))))
+        $('modelSummary').textContent = modelSummary()
+        const rr = $('reasonRow')
+        const m = curModel()
+        if (m) {
+          rr.style.display = ''
+          const selEl = $('reasonSelect')
+          selEl.replaceChildren()
+          const opts = [{ value: 'default', label: 'Default' }, ...m.efforts.filter((e) => e.value !== 'default')]
+          opts.forEach((o) => {
+            const op = document.createElement('option')
+            op.value = o.value; op.textContent = o.label
+            selEl.appendChild(op)
+          })
+          selEl.value = effort
+        } else {
+          rr.style.display = 'none'
+        }
+      }
+      function selectModel(id) {
+        modelId = id
+        const m = curModel()
+        if (!m || (effort !== 'default' && !m.efforts.some((e) => e.value === effort))) effort = 'default'
+        saveSel()
+        renderModels()
+      }
+      async function loadModels(agent) {
+        if (!agent) { models = []; renderModels(); return }
+        try {
+          const out = await orca.plugin.request('models.get', { agent })
+          models = out.models || []
+          const selM = models.find((m) => m.id === modelId)
+          if (modelId && !selM) { modelId = ''; effort = 'default' }
+        } catch (e) {
+          models = []
+          setError(e && e.message ? e.message : String(e))
+        }
+        renderModels()
+      }
+      function renderAgents() {
+        const wrap = $('agentRow')
+        wrap.style.display = agents.length > 1 ? '' : 'none'
+        const selEl = $('agentSelect')
+        selEl.replaceChildren()
+        agents.forEach((a) => {
+          const op = document.createElement('option')
+          op.value = a.id; op.textContent = a.name
+          selEl.appendChild(op)
+        })
+        if (agentId) selEl.value = agentId
+      }
+      function fmtTime(iso) {
+        const d = new Date(iso)
+        return isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      }
+      function jobMeta(j) {
+        const parts = []
+        if (j.mode === 'bot') {
+          parts.push('Bot · ' + (j.botName || 'bot'))
+          if (j.projectName) parts.push(j.projectName)
+        } else if (j.mode === 'floating') {
+          parts.push('Floating window')
+          if (j.agent) parts.push(j.agent)
+          if (j.modelLabel) parts.push(j.modelLabel.split('/').map((s) => s.trim()).pop() + (j.effort ? ' · ' + j.effort : ''))
+        } else {
+          if (j.projectName) parts.push(j.projectName)
+          if (j.agent) parts.push(j.agent)
+          if (j.modelLabel) parts.push(j.modelLabel.split('/').map((s) => s.trim()).pop() + (j.effort ? ' · ' + j.effort : ''))
+        }
+        parts.push(j.status)
+        const t = fmtTime(j.createdAt)
+        if (t) parts.push(t)
+        const first = (j.prompt || '').split('\n')[0].trim()
+        if (first) parts.push('“' + first.slice(0, 56) + '”')
+        if (j.error) parts.push(j.error.slice(0, 40))
+        return parts.join(' · ')
+      }
+      function renderJobs() {
+        const list = $('jobsList')
+        list.replaceChildren()
+        $('jobCount').textContent = String(jobs.length)
+        if (!jobs.length) {
+          const d = document.createElement('div')
+          d.className = 'muted xs'
+          d.textContent = 'Nothing dispatched yet from this panel.'
+          list.appendChild(d)
+          return
+        }
+        jobs.slice(0, 10).forEach((j) => {
+          const row = document.createElement('button')
+          row.className = 'jobRow'
+          const kind = j.mode === 'bot' ? 'bot' : j.mode === 'floating' ? 'floating' : 'project'
+          let ref = null
+          if (kind === 'bot') ref = bots.find((b) => b.id === j.botId) || { name: j.botName || 'bot', avatarCode: null }
+          else if (kind === 'project') ref = projects.find((p) => p.id === j.projectId) || { displayName: j.projectName || '', icon: null }
+          row.appendChild(miniIconFor(kind, ref))
+          const grow = document.createElement('span')
+          grow.style.flex = '1'
+          grow.style.minWidth = '0'
+          const title = document.createElement('div')
+          title.className = 'jobTitle'
+          title.textContent = j.name
+          const meta = document.createElement('div')
+          meta.className = 'jobMeta'
+          meta.textContent = jobMeta(j)
+          grow.append(title, meta)
+          row.appendChild(grow)
+          if (j.worktreeId && j.mode === 'worktree') {
+            row.addEventListener('click', async () => {
+              try { await orca.plugin.request('workspace.open', { worktreeId: j.worktreeId }) } catch (e) { setError(e && e.message ? e.message : String(e)) }
+            })
+          }
+          list.appendChild(row)
+        })
+      }
+      async function refreshJobs() {
+        try {
+          const out = await orca.plugin.request('jobs.get')
+          jobs = out.jobs || []
+          renderJobs()
+        } catch {}
+      }
+      function syncDispatchBtn() {
+        $('dispatchBtn').disabled = busy || !selectedTarget() || !$('prompt').value.trim()
+      }
+      function renderAttChips() {
+        const wrap = $('attChips')
+        wrap.replaceChildren()
+        attachments.forEach((a, i) => {
+          const chip = document.createElement('span'); chip.className = 'attChip'
+          const img = document.createElement('img'); img.src = a.dataUrl; img.alt = a.name
+          const rm = document.createElement('button')
+          rm.type = 'button'; rm.className = 'attRemove'; rm.textContent = '×'; rm.title = 'Remove image'
+          rm.addEventListener('click', () => { attachments.splice(i, 1); renderAttChips() })
+          chip.append(img, rm)
+          wrap.appendChild(chip)
+        })
+      }
+      function addAttachmentFile(file) {
+        if (!file.type.startsWith('image/')) return
+        if (attachments.length >= 4) { setError('You can attach up to 4 images.'); return }
+        if (file.size > 8 * 1024 * 1024) { setError('Image too large (max 8 MB): ' + (file.name || 'image')); return }
+        const reader = new FileReader()
+        reader.onload = () => {
+          attachments.push({ name: file.name || 'pasted-image', dataUrl: String(reader.result) })
+          renderAttChips()
+        }
+        reader.readAsDataURL(file)
+      }
+      async function dispatch() {
+        const text = $('prompt').value.trim()
+        const sel = selectedTarget()
+        if (!text || !sel || busy) return
+        busy = true
+        setError('')
+        syncDispatchBtn()
+        $('dispatchBtn').textContent = 'Dispatching…'
+        try {
+          let input
+          if (sel.type === 'bot') input = { mode: 'bot', botId: sel.bot.id, ...(sel.projectId ? {} : {}), prompt: text }
+          else if (sel.type === 'floating') input = { mode: 'floating', agent: agentId || undefined, ...(modelId ? { modelId, effort } : {}), prompt: text }
+          else input = { mode: 'worktree', projectId: sel.project.id, agent: agentId || undefined, ...(modelId ? { modelId, effort } : {}), prompt: text }
+          if (sel.type === 'bot' && sel.projectId) input.projectId = sel.projectId
+          if (attachments.length) input.attachments = attachments.map((a) => ({ name: a.name, dataUrl: a.dataUrl }))
+          const out = await orca.plugin.request('dispatch.send', input)
+          jobs = [out.job, ...jobs]
+          $('prompt').value = ''
+          attachments = []
+          renderAttChips()
+          renderJobs()
+        } catch (e) {
+          setError(e && e.message ? e.message : String(e))
+        } finally {
+          busy = false
+          $('dispatchBtn').textContent = 'Dispatch'
+          syncDispatchBtn()
+        }
+      }
+      async function loadAll() {
+        try {
+          const [t, a, j] = await Promise.all([
+            orca.plugin.request('targets.get'),
+            orca.plugin.request('agents.get'),
+            orca.plugin.request('jobs.get')
+          ])
+          projects = t.projects || []
+          bots = t.bots || []
+          agents = a.agents || []
+          jobs = j.jobs || []
+          if (!agents.some((x) => x.id === agentId)) {
+            const d = agents.find((x) => x.default) || agents[0]
+            if (d) agentId = d.id
+          }
+          const s = selectedTarget()
+          if (!s && projects[0]) sel = { mode: 'worktree', projectId: projects[0].id, botId: sel.botId }
+          setError('')
+          renderAgents()
+          renderTarget()
+          renderBrowse()
+          renderJobs()
+          await loadModels(agentId)
+        } catch (e) {
+          setError(e && e.message ? e.message : String(e))
+          renderTarget()
+        }
+      }
+      function bind() {
+        $('prevBtn').addEventListener('click', () => cycleTarget(-1))
+        $('nextBtn').addEventListener('click', () => cycleTarget(1))
+        $('refreshBtn').addEventListener('click', () => { void loadAll() })
+        $('targetBtn').addEventListener('click', (e) => {
+          e.stopPropagation()
+          renderBrowse()
+          $('browsePop').classList.toggle('open')
+          setTimeout(() => $('targetFilter').focus(), 30)
+        })
+        $('browsePop').addEventListener('click', (e) => e.stopPropagation())
+        document.addEventListener('click', () => closeBrowse())
+        $('targetFilter').addEventListener('input', renderBrowse)
+        $('targetFilter').addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeBrowse(); $('targetBtn').focus() } })
+        $('agentSelect').addEventListener('change', (e) => {
+          agentId = e.target.value; modelId = ''; effort = 'default'
+          saveSel(); void loadModels(agentId)
+        })
+        $('modelFilter').addEventListener('input', renderModels)
+        $('reasonSelect').addEventListener('change', (e) => { effort = e.target.value; saveSel(); renderModels() })
+        const promptEl = $('prompt')
+        promptEl.addEventListener('input', syncDispatchBtn)
+        promptEl.addEventListener('keydown', (e) => {
+          if (e.key !== 'Enter' || e.isComposing) return
+          if (e.shiftKey && !e.metaKey && !e.ctrlKey) return
+          e.preventDefault()
+          void dispatch()
+        })
+        promptEl.addEventListener('paste', (e) => {
+          const files = Array.from((e.clipboardData && e.clipboardData.files) || []).filter((f) => f.type.startsWith('image/'))
+          if (!files.length) return
+          e.preventDefault()
+          files.forEach(addAttachmentFile)
+        })
+        const composer = $('composer')
+        composer.addEventListener('dragover', (e) => { e.preventDefault(); composer.classList.add('drag') })
+        composer.addEventListener('dragleave', () => composer.classList.remove('drag'))
+        composer.addEventListener('drop', (e) => {
+          e.preventDefault(); composer.classList.remove('drag')
+          Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter((f) => f.type.startsWith('image/')).forEach(addAttachmentFile)
+        })
+        $('dispatchBtn').addEventListener('click', () => { void dispatch() })
+        try {
+          orca.plugin.on('target.cycle', ({ dir }) => cycleTarget(dir))
+        } catch {}
+        setInterval(() => { if (!document.hidden) void refreshJobs() }, 4000)
+      }
+      ;(async () => {
+        await loadSel()
+        bind()
+        await loadAll()
+        syncDispatchBtn()
+      })()
+    </script>
+  </body>
+</html>
