@@ -1,6 +1,7 @@
 // Runs src/worker.ts's activate(orca) with the orca object Orca passes, over a mock host.
 // Catalog reads shell out to the real Orca CLI on this machine; the Jev call is stubbed.
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { readFile } from 'node:fs/promises'
 import * as main from './worker'
 
 test('reads live catalogs and routes via a stubbed Jev', async () => {
@@ -227,5 +228,33 @@ test('stale saved Jev model/Base URL are ignored for LLM providers', async () =>
   assert.equal(cfg.provider, 'openai')
   assert.notEqual(cfg.model, 'jev-1.14.0')
   assert.notEqual(cfg.baseUrl, 'https://api.typesafe.ai')
+  await worker.deactivate()
+})
+
+test('chunked attachment upload reassembles the file and dispatch accepts its path', async () => {
+  const worker = await mountWorker(main, { host: mockHost({}) })
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')
+  const part1 = png.subarray(0, 5).toString('base64')
+  const part2 = png.subarray(5).toString('base64')
+  const { id }: any = await worker.request('attachment.begin', { name: 'screenshot.png', type: 'image/png' })
+  assert.ok(id)
+  await worker.request('attachment.chunk', { id, index: 0, data: part1 })
+  await assert.rejects(() => worker.request('attachment.chunk', { id, index: 9, data: part2 }), /out of order/)
+  await worker.request('attachment.chunk', { id, index: 1, data: part2 })
+  const done: any = await worker.request('attachment.finish', { id })
+  assert.equal(done.size, png.length)
+  const onDisk = await readFile(done.path)
+  assert.deepEqual([...onDisk], [...png])
+  // A path reference inside the attachments folder passes attachment validation
+  // (dispatch then fails only on the intentionally unknown bot).
+  await assert.rejects(
+    () => worker.request('dispatch.send', { mode: 'bot', botId: 'no-such-bot', prompt: 'hi', attachments: [{ name: done.name, path: done.path }] }),
+    /unknown bot/
+  )
+  // Paths outside the attachments folder are refused.
+  await assert.rejects(
+    () => worker.request('dispatch.send', { mode: 'bot', botId: 'no-such-bot', prompt: 'hi', attachments: [{ name: 'x.png', path: '/etc/hosts' }] }),
+    /outside the attachments folder/
+  )
   await worker.deactivate()
 })

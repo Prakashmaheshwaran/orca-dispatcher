@@ -4,9 +4,9 @@
 // classifiers over HTTPS when configured. State lives in plugin storage.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { AgentT, BotT, DispatchInput, DispatchJob, ModelT, ProjectT } from './protocol'
 
@@ -683,13 +683,70 @@ async function doBot(orca: OrcaWorkerApi, job: DispatchJob, bodyText: string): P
   await updateJob(orca, job.id, { status: 'failed', error: lastError })
 }
 
-async function saveAttachments(jobName: string, atts: { name: string; dataUrl: string }[]): Promise<{ names: string[]; suffix: string }> {
-  const dir = join(tmpdir(), 'orca-dispatch-attachments')
+function attachmentsDir(): string {
+  return join(tmpdir(), 'orca-dispatch-attachments')
+}
+
+const ATT_MIME_EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }
+
+/** Chunked uploads: the panel frame caps each message at ~65 KB, so images arrive in pieces. */
+const attachmentSessions = new Map<string, { ext: string; partPath: string; nextIndex: number; size: number; createdAt: number }>()
+
+async function attachmentBegin(name: string, type: string): Promise<{ id: string }> {
+  const now = Date.now()
+  for (const [id, s] of attachmentSessions) if (now - s.createdAt > 10 * 60 * 1000) attachmentSessions.delete(id)
+  const ext = ATT_MIME_EXT[String(type || '').trim().toLowerCase()] || (/\.(png|jpe?g|webp|gif)$/i.exec(String(name || ''))?.[1] || '').toLowerCase().replace('jpeg', 'jpg')
+  if (!ext) throw new Error('attachment type is not a supported image')
+  const dir = attachmentsDir()
+  await mkdir(dir, { recursive: true })
+  const id = Math.random().toString(16).slice(2, 14) + Math.random().toString(16).slice(2, 8)
+  const partPath = join(dir, id + '.part')
+  await writeFile(partPath, Buffer.alloc(0))
+  attachmentSessions.set(id, { ext, partPath, nextIndex: 0, size: 0, createdAt: now })
+  return { id }
+}
+
+async function attachmentChunk(id: string, index: number, data: string): Promise<{ ok: boolean; received: number }> {
+  const s = attachmentSessions.get(String(id || ''))
+  if (!s) throw new Error('unknown attachment upload')
+  if (Number(index) !== s.nextIndex) throw new Error('attachment chunks out of order')
+  if (typeof data !== 'string' || data.length > 60000) throw new Error('attachment chunk too large')
+  const buf = Buffer.from(data, 'base64')
+  s.size += buf.length
+  if (s.size > 8 * 1024 * 1024) throw new Error('attachment is too large (max 8 MB)')
+  await appendFile(s.partPath, buf)
+  s.nextIndex++
+  return { ok: true, received: s.nextIndex }
+}
+
+async function attachmentFinish(id: string): Promise<{ id: string; name: string; path: string; size: number }> {
+  const s = attachmentSessions.get(String(id || ''))
+  if (!s) throw new Error('unknown attachment upload')
+  attachmentSessions.delete(String(id))
+  const name = String(id) + '.' + s.ext
+  const full = join(attachmentsDir(), name)
+  await rename(s.partPath, full)
+  return { id: String(id), name, path: full, size: s.size }
+}
+
+async function saveAttachments(jobName: string, atts: { name?: string; dataUrl?: string; path?: string }[]): Promise<{ names: string[]; suffix: string }> {
+  const dir = attachmentsDir()
   await mkdir(dir, { recursive: true })
   const names: string[] = []
   let suffix = ''
   for (let i = 0; i < atts.length; i++) {
-    const m = /^data:image\/(png|jpeg|webp|gif);base64,(.+)$/s.exec(atts[i].dataUrl || '')
+    const att: any = atts[i] || {}
+    if (typeof att.path === 'string' && att.path) {
+      const full = resolve(att.path)
+      if (!full.startsWith(resolve(dir) + sep)) throw new Error('attachment ' + (i + 1) + ' path is outside the attachments folder')
+      const st = await stat(full).catch(() => null)
+      if (!st || !st.isFile()) throw new Error('attachment ' + (i + 1) + ' file not found')
+      if (st.size > 8 * 1024 * 1024) throw new Error('attachment ' + (i + 1) + ' is too large (max 8 MB)')
+      names.push(basename(full))
+      suffix += '\n\n[Attached image: ' + full + ' — please view it]'
+      continue
+    }
+    const m = /^data:image\/(png|jpeg|webp|gif);base64,(.+)$/s.exec(att.dataUrl || '')
     if (!m) throw new Error('attachment ' + (i + 1) + ' is not a supported image')
     const blob = Buffer.from(m[2], 'base64')
     if (blob.length > 8 * 1024 * 1024) throw new Error('attachment ' + (i + 1) + ' is too large (max 8 MB)')
@@ -1121,6 +1178,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('jobs.get', async () => ({ jobs: await listJobs(orca) }))
 
   orca.panels.handle('dispatch.send', async (input: DispatchInput) => dispatchSend(orca, input))
+
+  orca.panels.handle('attachment.begin', async ({ name, type }: { name: string; type: string }) => attachmentBegin(name, type))
+  orca.panels.handle('attachment.chunk', async ({ id, index, data }: { id: string; index: number; data: string }) => attachmentChunk(id, index, data))
+  orca.panels.handle('attachment.finish', async ({ id }: { id: string }) => attachmentFinish(id))
 
   orca.panels.handle('route.classify', async ({ text, hasAttachments }: { text: string; hasAttachments?: boolean }) => {
     const t = String(text || '').trim().slice(0, 4000)

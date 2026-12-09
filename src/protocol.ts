@@ -52,7 +52,7 @@ export type DispatchInput = {
   modelId?: string
   effort?: string
   prompt: string
-  attachments?: { name: string; dataUrl: string }[]
+  attachments?: { name: string; dataUrl?: string; path?: string }[]
 }
 
 declare module 'orca' {
@@ -63,6 +63,9 @@ declare module 'orca' {
     'jobs.get': { output: { jobs: DispatchJob[] } }
     'dispatch.send': { input: DispatchInput; output: { job: DispatchJob } }
     'workspace.open': { input: { worktreeId: string }; output: { ok: boolean } }
+    'attachment.begin': { input: { name: string; type: string }; output: { id: string } }
+    'attachment.chunk': { input: { id: string; index: number; data: string }; output: { ok: boolean; received: number } }
+    'attachment.finish': { input: { id: string }; output: { id: string; name: string; path: string; size: number } }
     'router.config.get': {
       output: { provider: string; model: string; baseUrl: string; threshold: number; timeoutSec: number; hasKey: boolean; keySource: string | null; cleanupProvider: string; cleanupModel: string; cleanupBaseUrl: string; cleanupHasKey: boolean; cleanupKeySource: string | null }
     }

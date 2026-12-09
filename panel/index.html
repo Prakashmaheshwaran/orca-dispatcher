@@ -664,12 +664,30 @@
         if (!file.type.startsWith('image/')) return
         if (attachments.length >= 4) { setError('You can attach up to 4 images.'); return }
         if (file.size > 8 * 1024 * 1024) { setError('Image too large (max 8 MB): ' + (file.name || 'image')); return }
-        const reader = new FileReader()
-        reader.onload = () => {
-          attachments.push({ name: file.name || 'pasted-image', dataUrl: String(reader.result) })
+        file.arrayBuffer().then((buf) => {
+          attachments.push({ name: file.name || 'pasted-image', type: file.type || '', size: file.size, buffer: buf, dataUrl: URL.createObjectURL(file) })
           renderAttChips()
+        }).catch(() => setError('Could not read that image.'))
+      }
+      function bytesToB64(bytes) {
+        let s = ''
+        for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192))
+        return btoa(s)
+      }
+      async function uploadAttachment(att) {
+        if (!att.buffer) return { name: att.name, dataUrl: att.dataUrl }
+        const { id } = await orca.plugin.request('attachment.begin', { name: att.name, type: att.type || '' })
+        const bytes = new Uint8Array(att.buffer)
+        const chunkSize = 24576
+        let index = 0
+        for (let off = 0; off < bytes.length; off += chunkSize) {
+          const data = bytesToB64(bytes.subarray(off, off + chunkSize))
+          await orca.plugin.request('attachment.chunk', { id, index, data })
+          index++
         }
-        reader.readAsDataURL(file)
+        if (!bytes.length) await orca.plugin.request('attachment.chunk', { id, index: 0, data: '' })
+        const done = await orca.plugin.request('attachment.finish', { id })
+        return { name: done.name, path: done.path }
       }
       let routeTarget = null
       let lastClassification = null
@@ -868,7 +886,14 @@
           else if (effMode === 'floating') input = { mode: 'floating', agent: effAgent, ...effModel, prompt: effPrompt }
           else input = { mode: 'worktree', projectId: effProjectId, agent: effAgent, ...effModel, prompt: effPrompt }
           if (effMode === 'bot' && effProjectId) input.projectId = effProjectId
-          if (attachments.length) input.attachments = attachments.map((a) => ({ name: a.name, dataUrl: a.dataUrl }))
+          if (attachments.length) {
+            const uploaded = []
+            for (let i = 0; i < attachments.length; i++) {
+              $('dispatchBtn').textContent = 'Uploading image ' + (i + 1) + '/' + attachments.length + '…'
+              uploaded.push(await uploadAttachment(attachments[i]))
+            }
+            input.attachments = uploaded
+          }
           const out = await orca.plugin.request('dispatch.send', input)
           jobs = [out.job, ...jobs]
           $('prompt').value = ''
