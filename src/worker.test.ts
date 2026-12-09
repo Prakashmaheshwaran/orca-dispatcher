@@ -37,6 +37,13 @@ test('reads live catalogs and routes via a stubbed Jev', async () => {
     assert.ok(String(routed.targetValue || '').startsWith('bot:'))
     assert.equal(routed.confidence, 0.93)
 
+    const greeted: any = await worker.request('route.classify', { text: 'say hi to mr eggbot' })
+    assert.equal(greeted.cleanedPrompt, 'hi')
+    const asked: any = await worker.request('route.classify', { text: 'ask Pocket Log to log my lunch' })
+    assert.equal(asked.cleanedPrompt, 'log my lunch')
+    const dispatched: any = await worker.request('route.classify', { text: 'dispatch this task in handshook: fix the login bug' })
+    assert.equal(dispatched.cleanedPrompt, 'fix the login bug')
+
     process.env.ORCA_ROUTER_PROVIDER = 'off'
     const off: any = await worker.request('route.classify', { text: 'log my lunch please' })
     assert.equal(off.targetValue, null)

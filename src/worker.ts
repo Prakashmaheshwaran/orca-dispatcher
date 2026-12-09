@@ -836,17 +836,31 @@ async function routeState(orca: OrcaWorkerApi, text: string, hasAttachments: boo
   return lines.join('\n')
 }
 
+function labelPattern(lab: string): string {
+  return lab.split(/[\s-]+/).filter(Boolean).map((w) => w.replace(/\.+$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\.?').join('[\\s-]+')
+}
+
 function cleanPrompt(text: string, opts: { label: string }[]): string {
   let t = text.trim()
   const labels = [...new Set(opts.map((o) => o.label))].sort((a, b) => b.length - a.length)
-  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   for (const lab of labels) {
-    const patterns = [
-      new RegExp('^(send|route|dispatch|give|file|log|post|ask|tell)\\s+(to\\s+)?' + esc(lab) + '\\s*[:\\-—]\\s*', 'i'),
-      new RegExp('^' + esc(lab) + '\\s*[:\\-—]\\s*', 'i')
+    const L = labelPattern(lab)
+    const tries: [RegExp, string][] = [
+      // "say hi to Mr Eggbot" -> "hi"
+      [new RegExp('^(?:say|tell|ask)\\s+(hi|hello|hey)\\s+to\\s+(?:the\\s+)?' + L + '\\b[\\s,.:\\-—]*', 'i'), '$1'],
+      // "ask Pocket Log to log my lunch" -> "log my lunch"
+      [new RegExp('^(?:ask|tell|say|send|give|route|dispatch|forward|post|file)\\s+(?:to\\s+)?(?:the\\s+)?' + L + '\\s+to\\s+', 'i'), ''],
+      // "dispatch this in handshook: fix login" -> "fix login"
+      [new RegExp('^(?:dispatch|route|send|run|do)\\s+(?:this\\s+)?(?:task\\s+|thing\\s+)?(?:in|into|to)\\s+(?:the\\s+)?' + L + '\\b[\\s,.:\\-—]*', 'i'), ''],
+      // "in handshook, fix login" -> "fix login"
+      [new RegExp('^in\\s+(?:the\\s+)?' + L + '\\b[\\s,.:\\-—]*', 'i'), ''],
+      // "send to Pocket Log: ..." / "Pocket Log: ..." / "Eggbot, do X"
+      [new RegExp('^(?:send|route|dispatch|give|file|log|post|ask|tell)\\s+(?:to\\s+)?' + L + '\\s*[:\\-—]\\s*', 'i'), ''],
+      [new RegExp('^' + L + '\\s*[:\\-—]\\s*', 'i'), ''],
+      [new RegExp('^' + L + '\\s*,\\s*', 'i'), '']
     ]
-    for (const pat of patterns) {
-      const cleaned = t.replace(pat, '')
+    for (const [pat, rep] of tries) {
+      const cleaned = t.replace(pat, rep)
       if (cleaned !== t && cleaned.trim()) return cleaned.trim()
     }
   }
