@@ -1,8 +1,8 @@
 {
   "manifestVersion": 2,
-  "id": "orca-dispatch-panel",
+  "id": "dispatcher",
   "name": "Dispatcher",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Dispatch tasks to Orca projects and bots from a native panel (backed by the local dispatch server included in this repo).",
   "license": "MIT",
   "engines": {
@@ -14,7 +14,7 @@
   "contributes": {
     "panels": [
       {
-        "id": "orca-dispatch-panel",
+        "id": "dispatcher",
         "title": "Dispatcher",
         "icon": "rocket",
         "entry": "panel/index.html",
