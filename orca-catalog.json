@@ -14,6 +14,70 @@
       "description": "Dispatch tasks to Orca projects and bots from a native panel \u2014 paste screenshots, cycle targets with Ctrl+E, model/reasoning picking, floating-window chats.",
       "releases": [
         {
+          "version": "0.11.3",
+          "commit": "8d067f27c1b8663f3496d076a1bea94536b7e9d0",
+          "contentHash": "067025b75144638eb5f604dc93c65140830dec710da058b442eac2e566b86856",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.291",
+          "name": "Dispatcher",
+          "license": "MIT",
+          "repository": "https://github.com/Prakashmaheshwaran/orca-dispatcher",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Dispatcher"
+            },
+            {
+              "kind": "commands",
+              "name": "Orca Dispatch: next target"
+            },
+            {
+              "kind": "commands",
+              "name": "Orca Dispatch: previous target"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Ctrl+E",
+              "detail": "dispatch.cycleNext"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Ctrl+Shift+E",
+              "detail": "dispatch.cyclePrev"
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "settings:own",
+            "secrets:own"
+          ],
+          "images": {
+            "icon": {
+              "path": "assets/listing/icon.png",
+              "alt": "Dispatcher",
+              "sha256": "c61c3d7741210f38c3aeba45afbf35f756ee95ba42fb4f70b6a599017dfa49ef",
+              "width": 256,
+              "height": 256
+            },
+            "cover": {
+              "path": "assets/listing/cover.png",
+              "alt": "Dispatcher cover: dispatch tasks to projects, bots and floating chats from one Orca panel",
+              "sha256": "73490ffe0ee3685ce5c502f1dd5e03c486f4b2f080a061f6bb2a288ff8a03809",
+              "width": 1600,
+              "height": 1000
+            },
+            "screenshots": [
+              {
+                "path": "assets/listing/screenshot-panel.png",
+                "alt": "The Dispatcher panel inside Orca with target picker, prompt box and dispatch history",
+                "sha256": "d44db52c90237f546483dd1e83290700c4081f58fe20daf4b632e6c912392254",
+                "width": 1600,
+                "height": 1000
+              }
+            ]
+          }
+        },
+        {
           "version": "0.11.2",
           "commit": "ebc26130e79b804564c4722072f1d9f0c8c66ef1",
           "contentHash": "70c9bda807ac32ad466b96ec6449c95f74e5f632491c91ede36145835c16ad79",
