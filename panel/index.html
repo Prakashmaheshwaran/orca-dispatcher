@@ -63,6 +63,10 @@
       .routeChip.low { border-color: #6e551f; color: #ffd479; }
       .routeChip.low .conf { color: #ffd479; }
       .routeChipClear { width: 20px; height: 20px; border-radius: 50%; background: color-mix(in srgb, currentColor 14%, transparent); font-size: 11px; display: grid; place-items: center; flex: none; }
+      .modeSeg { display: flex; gap: 4px; padding: 3px; margin-bottom: 10px; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 999px; background: color-mix(in srgb, currentColor 7%, transparent); }
+      .segBtn { flex: 1; padding: 6px 10px; border-radius: 999px; font-weight: 600; color: color-mix(in srgb, currentColor 60%, transparent); }
+      .segBtn.active { background: #2f7d3a; color: #fff; }
+      details.locked { opacity: .45; pointer-events: none; }
       .summary { margin: 8px 0 2px; }
       details { margin-top: 10px; }
       details summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
@@ -117,6 +121,11 @@
       <button class="iconBtn" id="refreshBtn" title="Refresh" aria-label="Refresh">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15.36-6.36L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15.36 6.36L3 16"/><path d="M3 21v-5h5"/></svg>
       </button>
+    </div>
+
+    <div class="modeSeg" id="modeSeg">
+      <button type="button" class="segBtn" id="modeManualBtn">Manual</button>
+      <button type="button" class="segBtn" id="modeAutoBtn">Auto route</button>
     </div>
 
     <div class="targetRow" id="targetRow">
@@ -219,6 +228,7 @@
 
       let projects = [], bots = [], agents = [], models = [], jobs = []
       let sel = { mode: 'worktree', projectId: '', botId: '' }
+      let routeMode = 'manual'
       let agentId = '', modelId = '', effort = 'default'
       let attachments = [], busy = false
 
@@ -256,7 +266,7 @@
         return list
       }
       function cycleTarget(dir) {
-        clearRoute()
+        setRouteMode('manual')
         const list = targetListAll().filter((t) => !t.disabled)
         if (!list.length) return
         const curVal = sel.mode === 'bot' ? 'bot:' + sel.botId : sel.mode === 'floating' ? 'floating' : 'project:' + sel.projectId
@@ -265,7 +275,7 @@
         applyTargetValue(list[(cur + dir + list.length) % list.length].value)
       }
       function applyTargetValue(v) {
-        clearRoute()
+        setRouteMode('manual')
         if (v === 'floating') sel = { ...sel, mode: 'floating' }
         else if (v.startsWith('bot:')) sel = { ...sel, mode: 'bot', botId: v.slice(4) }
         else if (v.startsWith('project:')) sel = { ...sel, mode: 'worktree', projectId: v.slice(8) }
@@ -273,7 +283,7 @@
         renderTarget()
       }
       async function saveSel() {
-        try { await orca.storage.set('od.selection', { ...sel, agentId, modelId, effort }) } catch {}
+        try { await orca.storage.set('od.selection', { ...sel, agentId, modelId, effort, routeMode }) } catch {}
       }
       async function loadSel() {
         try {
@@ -285,6 +295,7 @@
             if (typeof v.agentId === 'string') agentId = v.agentId
             if (typeof v.modelId === 'string') modelId = v.modelId
             if (typeof v.effort === 'string') effort = v.effort
+            if (v.routeMode === 'auto' || v.routeMode === 'manual') routeMode = v.routeMode
           }
         } catch {}
       }
@@ -579,6 +590,18 @@
       let routeTarget = null
       let lastClassification = null
       let routeTimer = null
+      function setRouteMode(mode) {
+        routeMode = mode === 'auto' ? 'auto' : 'manual'
+        saveSel()
+        renderModeSeg()
+        if (routeMode === 'manual') clearRoute()
+        else scheduleClassify()
+      }
+      function renderModeSeg() {
+        $('modeManualBtn').classList.toggle('active', routeMode === 'manual')
+        $('modeAutoBtn').classList.toggle('active', routeMode === 'auto')
+        $('modelDetails').classList.toggle('locked', routeMode === 'auto')
+      }
       function clearRoute() {
         routeTarget = null
         $('routeChip').hidden = true
@@ -600,6 +623,7 @@
       }
       async function classifyRoute() {
         const text = $('prompt').value.trim()
+        if (routeMode !== 'auto') { clearRoute(); return }
         if (text.length < 3) { clearRoute(); return }
         try {
           const data = await orca.plugin.request('route.classify', { text, hasAttachments: attachments.length > 0 })
@@ -668,9 +692,10 @@
       async function dispatch() {
         const rawText = $('prompt').value.trim()
         if (!rawText || busy) return
-        if (!routeTarget || routeTarget.text !== rawText) await classifyRoute()
+        const auto = routeMode === 'auto'
+        if (auto && (!routeTarget || routeTarget.text !== rawText)) await classifyRoute()
         let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
-        if (routeTarget && routeTarget.text === rawText) {
+        if (auto && routeTarget && routeTarget.text === rawText) {
           const v = routeTarget.value
           if (v === 'floating') effMode = 'floating'
           else if (v.startsWith('bot:')) { effMode = 'bot'; effBotId = v.slice(4) }
@@ -678,7 +703,7 @@
           effPrompt = routeTarget.cleanedPrompt || rawText
         }
         if (!selectedTarget() && !routeTarget) return
-        if (lastClassification && lastClassification.text === rawText && lastClassification.value) {
+        if (auto && lastClassification && lastClassification.text === rawText && lastClassification.value) {
           const usedValue = effMode === 'floating' ? 'floating' : effMode === 'bot' ? 'bot:' + effBotId : 'project:' + effProjectId
           if (usedValue !== lastClassification.value && effProjectId) {
             void orca.plugin.request('route.correct', { text: rawText, targetValue: usedValue, classifiedValue: lastClassification.value }).catch(() => {})
@@ -690,9 +715,11 @@
         $('dispatchBtn').textContent = 'Dispatching…'
         try {
           let input
+          const effAgent = auto ? ((agents.find((a) => a.default) || agents[0] || {}).id || undefined) : (agentId || undefined)
+          const effModel = auto ? {} : (modelId ? { modelId, effort } : {})
           if (effMode === 'bot') input = { mode: 'bot', botId: effBotId, prompt: effPrompt }
-          else if (effMode === 'floating') input = { mode: 'floating', agent: agentId || undefined, ...(modelId ? { modelId, effort } : {}), prompt: effPrompt }
-          else input = { mode: 'worktree', projectId: effProjectId, agent: agentId || undefined, ...(modelId ? { modelId, effort } : {}), prompt: effPrompt }
+          else if (effMode === 'floating') input = { mode: 'floating', agent: effAgent, ...effModel, prompt: effPrompt }
+          else input = { mode: 'worktree', projectId: effProjectId, agent: effAgent, ...effModel, prompt: effPrompt }
           if (effMode === 'bot' && effProjectId) input.projectId = effProjectId
           if (attachments.length) input.attachments = attachments.map((a) => ({ name: a.name, dataUrl: a.dataUrl }))
           const out = await orca.plugin.request('dispatch.send', input)
@@ -794,6 +821,8 @@
           try { await saveRouterConfig({ apiKey: null }); status.textContent = 'Saved key cleared' }
           catch (e) { status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e)) }
         })
+        $('modeManualBtn').addEventListener('click', () => setRouteMode('manual'))
+        $('modeAutoBtn').addEventListener('click', () => setRouteMode('auto'))
         $('dispatchBtn').addEventListener('click', () => { void dispatch() })
         try {
           orca.plugin.on('target.cycle', ({ dir }) => cycleTarget(dir))
@@ -805,6 +834,7 @@
         bind()
         await loadAll()
         void loadRouterConfig()
+        renderModeSeg()
         syncDispatchBtn()
       })()
     </script>
