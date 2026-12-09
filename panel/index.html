@@ -90,6 +90,11 @@
         border-radius: 10px; padding: 9px 11px; font-size: 12.5px;
       }
       .errorBox.show { display: block; }
+      .btnSec { padding: 8px 16px; border-radius: 10px; background: #2f7d3a; color: #fff; font-weight: 600; }
+      .btnSec:hover { background: #359146; }
+      .ghostBtn { padding: 8px 12px; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 10px; }
+      .rowFlex { display: flex; gap: 8px; }
+      .rowFlex > div { flex: 1; min-width: 0; }
       .dispatchBtn {
         width: 100%; margin-top: 10px; padding: 11px; border-radius: 12px;
         background: #2f7d3a; color: #fff; font-weight: 600; font-size: 14px;
@@ -147,6 +152,51 @@
           <label class="fieldLabel" for="reasonSelect">Reasoning</label>
           <select id="reasonSelect"></select>
         </div>
+      </div>
+    </details>
+
+    <details id="classifierDetails">
+      <summary>Classifier (Jev) <span class="muted xs" id="routerSummary">…</span></summary>
+      <div class="colGap">
+        <div>
+          <label class="fieldLabel" for="routerProviderSel">Provider</label>
+          <select id="routerProviderSel">
+            <option value="jev">Jev (TypeSafe)</option>
+            <option value="openai">OpenAI</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="ollama">Ollama (local)</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <div>
+          <label class="fieldLabel" for="routerKeyInput">API key</label>
+          <input id="routerKeyInput" type="password" autocomplete="off" placeholder="Leave blank to keep the saved key" />
+          <div class="muted xs" id="routerKeyState" style="margin-top:4px"></div>
+        </div>
+        <div>
+          <label class="fieldLabel" for="routerModelInput">Model</label>
+          <input id="routerModelInput" type="text" placeholder="jev-1.14.0" />
+        </div>
+        <div>
+          <label class="fieldLabel" for="routerBaseInput">Base URL (optional override)</label>
+          <input id="routerBaseInput" type="text" placeholder="Provider default" />
+        </div>
+        <div class="rowFlex">
+          <div>
+            <label class="fieldLabel" for="routerThresholdInput">Min confidence (0–1)</label>
+            <input id="routerThresholdInput" type="number" step="0.05" min="0" max="1" />
+          </div>
+          <div>
+            <label class="fieldLabel" for="routerTimeoutInput">Timeout (seconds)</label>
+            <input id="routerTimeoutInput" type="number" step="0.5" min="0.5" max="10" />
+          </div>
+        </div>
+        <div class="rowFlex" style="align-items:center">
+          <button type="button" class="btnSec" id="routerSaveBtn">Save</button>
+          <button type="button" class="ghostBtn" id="routerTestBtn">Test routing</button>
+          <button type="button" class="ghostBtn" id="routerClearKeyBtn" hidden>Clear saved key</button>
+        </div>
+        <div class="muted xs" id="routerStatus"></div>
       </div>
     </details>
 
@@ -569,6 +619,52 @@
         routeTimer = setTimeout(() => { void classifyRoute() }, 300)
       }
 
+      async function loadRouterConfig() {
+        try {
+          const cfg = await orca.plugin.request('router.config.get')
+          if (!cfg) return
+          $('routerProviderSel').value = cfg.provider || 'jev'
+          $('routerModelInput').value = cfg.model || ''
+          $('routerBaseInput').value = cfg.baseUrl || ''
+          $('routerThresholdInput').value = String(cfg.threshold ?? 0.6)
+          $('routerTimeoutInput').value = String(cfg.timeoutSec ?? 2.5)
+          $('routerKeyState').textContent = cfg.hasKey
+            ? 'Key saved (' + (cfg.keySource || 'plugin') + ')'
+            : 'No key — classifier unavailable until saved here or set in environment'
+          $('routerClearKeyBtn').hidden = !(cfg.hasKey && cfg.keySource === 'saved in plugin')
+          $('routerSummary').textContent = cfg.provider === 'off' ? 'Off' : cfg.provider + ' · ' + (cfg.model || 'no model') + (cfg.hasKey ? '' : ' · no key')
+        } catch {}
+      }
+      async function saveRouterConfig(extra) {
+        const input = {
+          provider: $('routerProviderSel').value,
+          model: $('routerModelInput').value.trim(),
+          baseUrl: $('routerBaseInput').value.trim(),
+          threshold: parseFloat($('routerThresholdInput').value),
+          timeoutSec: parseFloat($('routerTimeoutInput').value)
+        }
+        const keyVal = $('routerKeyInput').value.trim()
+        if (keyVal) input.apiKey = keyVal
+        if (extra) Object.assign(input, extra)
+        const cfg = await orca.plugin.request('router.config.set', input)
+        $('routerKeyInput').value = ''
+        clearRoute()
+        await loadRouterConfig()
+        return cfg
+      }
+      async function testRouting() {
+        const status = $('routerStatus')
+        status.textContent = 'Testing…'
+        try {
+          const data = await orca.plugin.request('route.classify', { text: 'log my lunch please', hasAttachments: false })
+          if (data && data.targetValue) status.textContent = 'Works — routes to ' + data.label + ' (' + Math.round((data.confidence || 0) * 100) + '%)'
+          else if (data && data.suggestedValue) status.textContent = 'Reachable — suggestion ' + data.label + ' is below threshold'
+          else status.textContent = 'Unavailable' + (data && data.detail ? ': ' + data.detail : data && data.reason ? ': ' + data.reason : '')
+        } catch (e) {
+          status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e))
+        }
+      }
+
       async function dispatch() {
         const rawText = $('prompt').value.trim()
         if (!rawText || busy) return
@@ -685,6 +781,19 @@
           Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter((f) => f.type.startsWith('image/')).forEach(addAttachmentFile)
         })
         $('routeChipClear').addEventListener('click', () => { clearRoute(); $('prompt').focus() })
+        $('routerSaveBtn').addEventListener('click', async () => {
+          const status = $('routerStatus')
+          status.textContent = 'Saving…'
+          try { await saveRouterConfig(); status.textContent = 'Saved ✓' }
+          catch (e) { status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e)) }
+        })
+        $('routerTestBtn').addEventListener('click', () => { void testRouting() })
+        $('routerClearKeyBtn').addEventListener('click', async () => {
+          const status = $('routerStatus')
+          status.textContent = 'Clearing…'
+          try { await saveRouterConfig({ apiKey: null }); status.textContent = 'Saved key cleared' }
+          catch (e) { status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e)) }
+        })
         $('dispatchBtn').addEventListener('click', () => { void dispatch() })
         try {
           orca.plugin.on('target.cycle', ({ dir }) => cycleTarget(dir))
@@ -695,6 +804,7 @@
         await loadSel()
         bind()
         await loadAll()
+        void loadRouterConfig()
         syncDispatchBtn()
       })()
     </script>

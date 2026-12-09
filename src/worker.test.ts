@@ -57,3 +57,27 @@ test('reads live catalogs and routes via a stubbed Jev', async () => {
     else process.env.TYPESAFE_API_KEY = originalKey
   }
 })
+
+test('router config round-trips through settings and the encrypted secret', async () => {
+  const prevProvider = process.env.ORCA_ROUTER_PROVIDER
+  const prevKey = process.env.TYPESAFE_API_KEY
+  delete process.env.ORCA_ROUTER_PROVIDER
+  delete process.env.TYPESAFE_API_KEY
+  try {
+    const worker = await mountWorker(main, {
+      host: mockHost({ settings: { routerProvider: 'jev' }, secrets: { routerApiKey: 'sk-ui-test' } })
+    })
+    const cfg: any = await worker.request('router.config.get')
+    assert.equal(cfg.provider, 'jev')
+    assert.equal(cfg.hasKey, true)
+    assert.ok(!JSON.stringify(cfg).includes('sk-ui-test'))
+    const cleared: any = await worker.request('router.config.set', { apiKey: null })
+    assert.equal(cleared.hasKey, false)
+    await worker.deactivate()
+  } finally {
+    if (prevProvider === undefined) delete process.env.ORCA_ROUTER_PROVIDER
+    else process.env.ORCA_ROUTER_PROVIDER = prevProvider
+    if (prevKey === undefined) delete process.env.TYPESAFE_API_KEY
+    else process.env.TYPESAFE_API_KEY = prevKey
+  }
+})

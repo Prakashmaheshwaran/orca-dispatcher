@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "dispatcher",
   "name": "Dispatcher",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Dispatch tasks to Orca projects and bots from a native panel — fully standalone, no server required.",
   "license": "MIT",
   "engines": {
@@ -34,6 +34,46 @@
         "when": "global"
       }
     ],
+    "settings": [
+      {
+        "key": "routerProvider",
+        "title": "Classifier provider",
+        "description": "Who routes your tasks. The API key is set separately in the panel's Classifier section (stored encrypted).",
+        "type": "string",
+        "default": "jev",
+        "enum": ["jev", "openai", "openrouter", "ollama", "off"],
+        "enumLabels": ["Jev (TypeSafe)", "OpenAI", "OpenRouter", "Ollama (local)", "Off"]
+      },
+      {
+        "key": "routerModel",
+        "title": "Classifier model",
+        "type": "string",
+        "default": "jev-1.14.0",
+        "placeholder": "jev-1.14.0"
+      },
+      {
+        "key": "routerBaseUrl",
+        "title": "Classifier base URL (optional)",
+        "type": "string",
+        "placeholder": "Leave empty for the provider default"
+      },
+      {
+        "key": "routerMinConfidence",
+        "title": "Min confidence to auto-route (0–1)",
+        "type": "number",
+        "default": 0.6,
+        "minimum": 0,
+        "maximum": 1
+      },
+      {
+        "key": "routerTimeoutSec",
+        "title": "Classifier timeout (seconds)",
+        "type": "number",
+        "default": 2.5,
+        "minimum": 0.5,
+        "maximum": 10
+      }
+    ],
     "keybindings": [
       {
         "command": "dispatch.cycleNext",
@@ -50,6 +90,12 @@
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
     }
   ]
 }

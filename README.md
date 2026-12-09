@@ -74,24 +74,24 @@ itself.
 
 ## Classifier routing (optional, Jev)
 
-With a TypeSafe API key configured in Orca's environment, typing a task
-suggests its target — project, bot, or floating window — in a chip above
-the composer, and dispatch follows the chip. Manual cycling/picking always
-overrides and teaches it via logged corrections.
+**Configure it in the UI:** open the panel's **Classifier (Jev)** section
+(or Settings → Plugins → Dispatcher for provider/model/threshold) and
+paste your key there — it's stored in the plugin's encrypted secrets
+store, never in the repo. The section's **Test routing** button verifies
+the key end-to-end. Typing a task then suggests its target — project,
+bot, or floating window — in a chip above the composer, and dispatch
+follows the chip. Manual cycling/picking always overrides and teaches
+it via logged corrections kept in plugin storage.
 
-```sh
-# macOS: persist for GUI apps, then restart Orca
-launchctl setenv TYPESAFE_API_KEY <your-key>
-```
-
-Config (environment variables, all optional): `ORCA_ROUTER_PROVIDER`
+Environment variables still work as a fallback (UI settings win):
+`TYPESAFE_API_KEY`, `ORCA_ROUTER_PROVIDER`
 (`jev`|`openai`|`openrouter`|`ollama`|`off`, default `jev`),
 `ORCA_ROUTER_MODEL` (default `jev-1.14.0`), `ORCA_ROUTER_BASE_URL`,
 `ORCA_ROUTER_MIN_CONFIDENCE` (default `0.6`),
 `ORCA_ROUTER_TIMEOUT_SEC` (default `2.5`). Without a key the router
 reports unavailable and the panel falls back to manual selection silently.
-Your task text is sent to the provider for classification; set
-`ORCA_ROUTER_PROVIDER=off` to disable.
+Your task text is sent to the provider for classification; set the
+provider to `off` to disable.
 
 ## How it works
 

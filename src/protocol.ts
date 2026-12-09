@@ -63,6 +63,13 @@ declare module 'orca' {
     'jobs.get': { output: { jobs: DispatchJob[] } }
     'dispatch.send': { input: DispatchInput; output: { job: DispatchJob } }
     'workspace.open': { input: { worktreeId: string }; output: { ok: boolean } }
+    'router.config.get': {
+      output: { provider: string; model: string; baseUrl: string; threshold: number; timeoutSec: number; hasKey: boolean; keySource: string | null }
+    }
+    'router.config.set': {
+      input: { provider?: string; model?: string; baseUrl?: string; threshold?: number; timeoutSec?: number; apiKey?: string | null }
+      output: { provider: string; model: string; baseUrl: string; threshold: number; timeoutSec: number; hasKey: boolean; keySource: string | null }
+    }
     'route.classify': {
       input: { text: string; hasAttachments?: boolean }
       output: {
