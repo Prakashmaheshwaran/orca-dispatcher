@@ -2,9 +2,21 @@
   "manifestVersion": 2,
   "id": "dispatcher",
   "name": "Dispatcher",
-  "version": "0.11.2",
+  "version": "0.11.3",
   "description": "Dispatch tasks to Orca projects and bots from a native panel — fully standalone, no server required.",
   "license": "MIT",
+  "icon": "assets/listing/icon.png",
+  "cover": {
+    "path": "assets/listing/cover.png",
+    "alt": "Dispatcher cover: dispatch tasks to projects, bots and floating chats from one Orca panel"
+  },
+  "screenshots": [
+    {
+      "path": "assets/listing/screenshot-panel.png",
+      "alt": "The Dispatcher panel inside Orca with target picker, prompt box and dispatch history",
+      "caption": "One native panel: targets, paste-to-attach, one-click dispatch history"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.291"
   },
