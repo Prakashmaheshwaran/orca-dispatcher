@@ -258,3 +258,163 @@ test('chunked attachment upload reassembles the file and dispatch accepts its pa
   )
   await worker.deactivate()
 })
+
+function storedJob(over: Record<string, unknown> = {}): any {
+  return {
+    id: 'job-1',
+    name: 'fix-login-1209',
+    mode: 'worktree',
+    status: 'dispatched',
+    projectId: null,
+    projectName: null,
+    botId: null,
+    botName: null,
+    agent: 'opencode',
+    modelId: null,
+    modelLabel: null,
+    effort: null,
+    note: null,
+    error: null,
+    prompt: 'fix the login bug',
+    createdAt: new Date(0).toISOString(),
+    worktreeId: 'wt-1',
+    handle: 'term_1',
+    surface: null,
+    attachments: [],
+    liveState: null,
+    liveOutcome: null,
+    botChatId: null,
+    existingWorktree: false,
+    ...over
+  }
+}
+
+test('agent status events update the status bar, notify once per state and post jobs.updated', async () => {
+  const host = mockHost({
+    storage: { jobs: [storedJob()] },
+    results: {
+      'statusBar.update': () => ({ ok: true }),
+      'notifications.show': () => ({ ok: true }),
+      'workspace.list': () => ({ workspaces: [], truncated: false }),
+      'agents.list': () => ({ agents: [] })
+    }
+  })
+  const worker = await mountWorker(main, { host })
+
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'wt-1',
+    workspaceListId: 'wt-1',
+    paneKey: 'pane-1',
+    terminalId: 'term_1',
+    state: 'working',
+    receivedAt: Date.now()
+  })
+  const bars = host.callsOf('statusBar.update') as any[]
+  assert.ok(bars.some((p) => String(p.text).includes('working')))
+
+  const doneEvent = {
+    workspaceId: 'wt-1',
+    workspaceListId: 'wt-1',
+    paneKey: 'pane-1',
+    terminalId: 'term_1',
+    state: 'done' as const,
+    receivedAt: Date.now(),
+    mainAgent: { state: 'done' as const, outcome: 'success' as const, stateStartedAt: Date.now() }
+  }
+  await worker.emit('agent.status.changed', doneEvent)
+  await worker.emit('agent.status.changed', doneEvent)
+  const notes = host.callsOf('notifications.show') as any[]
+  assert.equal(notes.length, 1, 'a finished job notifies exactly once')
+  assert.match(String(notes[0].title), /finished/)
+
+  await worker.emit('agent.status.changed', { ...doneEvent, state: 'blocked', mainAgent: { state: 'blocked', stateStartedAt: Date.now() } })
+  const afterBlocked = host.callsOf('notifications.show') as any[]
+  assert.equal(afterBlocked.length, 2)
+  assert.match(String(afterBlocked[1].title), /needs input/)
+
+  assert.ok(worker.posts.some((p) => p.event === 'jobs.updated'))
+  const stored = host.data().storage.jobs as any[]
+  assert.equal(stored[0].liveState, 'blocked')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('jobs.delete removes one job, or only the failed ones', async () => {
+  const host = mockHost({
+    storage: {
+      jobs: [
+        storedJob({ id: 'ok-1', status: 'dispatched' }),
+        storedJob({ id: 'bad-1', status: 'failed', error: 'boom' })
+      ]
+    }
+  })
+  const worker = await mountWorker(main, { host })
+
+  const one: any = await worker.request('jobs.delete', { id: 'ok-1' })
+  assert.equal(one.removed, 1)
+  assert.equal(one.jobs.length, 1)
+  assert.equal(one.jobs[0].id, 'bad-1')
+
+  const failed: any = await worker.request('jobs.delete', { mode: 'failed' })
+  assert.equal(failed.removed, 1)
+  assert.deepEqual(failed.jobs, [])
+  const left: any = await worker.request('jobs.get')
+  assert.deepEqual(left.jobs, [])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('worktrees.get lists worktrees and names the focused workspace', async () => {
+  const host = mockHost({
+    results: {
+      'workspace.list': () => ({
+        workspaces: [
+          { id: 'wt-1', kind: 'worktree', name: 'fix-login', projectId: 'github:a/b', path: '/tmp/fix-login', branch: 'refs/heads/fix-login', hostId: 'local' },
+          { id: 'wt-2', kind: 'worktree', name: 'main', projectId: 'github:a/b', path: '/tmp/main', branch: 'refs/heads/main', hostId: 'local' },
+          { id: 'folder-1', kind: 'folder', name: 'Notes', projectId: null, path: '/tmp/notes', branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      }),
+      'workspace.readContext': () => ({ workspaceId: 'wt-1', branch: 'fix-login', displayName: 'fix-login', terminals: [] })
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const out: any = await worker.request('worktrees.get')
+  assert.equal(out.worktrees.length, 2, 'folder workspaces are not worktrees')
+  assert.equal(out.worktrees[0].branch, 'fix-login')
+  assert.equal(out.currentWorkspaceId, 'wt-1')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('bot dispatch attaches project context only when the panel opts in', () => {
+  const plain = (main as any).botDispatchBody('log my lunch', 'Pocket Log', undefined)
+  assert.equal(plain, 'log my lunch')
+  const opted = (main as any).botDispatchBody('log my lunch', 'Pocket Log', 'github:a/b')
+  assert.match(opted, /^Project context: Pocket Log \(github:a\/b\)/)
+  assert.match(opted, /log my lunch$/)
+})
+
+test('dispatch rejects an unknown or cross-project existing worktree', async () => {
+  const host = mockHost({
+    results: {
+      'workspace.list': () => ({
+        workspaces: [
+          { id: 'wt-other', kind: 'worktree', name: 'other', projectId: 'github:prakashmaheshwaran/voxta', path: '/tmp/other', branch: 'refs/heads/main', hostId: 'local' }
+        ],
+        truncated: false
+      })
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  await assert.rejects(
+    () => worker.request('dispatch.send', { mode: 'worktree', projectId: 'github:prakashmaheshwaran/handshook', worktreeId: 'wt-missing', prompt: 'do a thing' }),
+    /unknown worktree/
+  )
+  await assert.rejects(
+    () => worker.request('dispatch.send', { mode: 'worktree', projectId: 'github:prakashmaheshwaran/handshook', worktreeId: 'wt-other', prompt: 'do a thing' }),
+    /not in project/
+  )
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

@@ -1,6 +1,6 @@
-// The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
-// The worker is a thin proxy to the local Orca Dispatch server (127.0.0.1:4789),
-// which owns all dispatch logic (models, two-step launch, bot dispatcher identity).
+// The panel <-> worker contract, declared once: panel/index.html and src/worker.ts both read it.
+// The worker runs the local Orca CLI itself (projects, bots, worktrees, agents) and keeps every
+// job in plugin storage; there is no external server.
 export {}
 
 export type ProjectT = {
@@ -26,6 +26,18 @@ export type ModelT = {
   isDefault: boolean
   efforts: { value: string; label: string }[]
 }
+/** One Orca workspace the panel can target instead of creating a new worktree. */
+export type WorktreeT = {
+  id: string
+  name: string
+  projectId: string | null
+  branch: string | null
+  path: string | null
+  isMain?: boolean
+}
+/** Live state Orca reports for the agent behind a dispatched job. */
+export type LiveStateT = 'working' | 'blocked' | 'waiting' | 'done'
+
 export type DispatchJob = {
   id: string
   name: string
@@ -36,6 +48,7 @@ export type DispatchJob = {
   projectName: string | null
   botName: string | null
   agent: string | null
+  modelId?: string | null
   modelLabel: string | null
   effort: string | null
   note: string | null
@@ -43,16 +56,40 @@ export type DispatchJob = {
   prompt: string
   createdAt: string
   worktreeId: string | null
+  /** Terminal handle (term_…) or chat/session id the dispatch landed in. */
+  handle?: string | null
+  /** What Orca opened for the job: worktree, floating, home-chat, bot-chat, … */
+  surface?: string | null
+  /** Saved attachment file names handed to the agent. */
+  attachments?: string[]
+  /** Live status mirrored from Orca's agent events / workspace status. */
+  liveState?: LiveStateT | null
+  /** The agent's own outcome when it finished (success, failure, …). */
+  liveOutcome?: string | null
+  /** Bot chat the job lives in, so job.open can focus it again. */
+  botChatId?: string | null
+  /** True when the job was launched into an existing worktree instead of a new one. */
+  existingWorktree?: boolean
 }
 export type DispatchInput = {
   mode: string
   projectId?: string
   botId?: string
+  botName?: string
   agent?: string
   modelId?: string
   effort?: string
   prompt: string
+  name?: string
+  /** Launch into this existing worktree (mode: 'worktree') instead of creating one. */
+  worktreeId?: string
   attachments?: { name: string; dataUrl?: string; path?: string }[]
+  handle?: string | null
+  surface?: string | null
+  liveState?: LiveStateT | null
+  liveOutcome?: string | null
+  botChatId?: string | null
+  existingWorktree?: boolean
 }
 
 declare module 'orca' {
@@ -62,6 +99,13 @@ declare module 'orca' {
     'models.get': { input: { agent: string }; output: { models: ModelT[] } }
     'jobs.get': { output: { jobs: DispatchJob[] } }
     'dispatch.send': { input: DispatchInput; output: { job: DispatchJob } }
+    /** Open any dispatched job: worktree, floating chat or bot chat. */
+    'job.open': { input: { id?: string; worktreeId?: string }; output: { ok: boolean } }
+    /** Send a follow-up message into a dispatched job's chat or terminal. */
+    'job.followup': { input: { id: string; text: string }; output: { ok: boolean; via?: string } }
+    'jobs.delete': { input: { id?: string; mode?: 'failed' | 'all' }; output: { jobs: DispatchJob[]; removed: number } }
+    'worktrees.get': { output: { worktrees: WorktreeT[]; currentWorkspaceId: string | null } }
+    /** Kept for older panels; open a worktree job by id instead. */
     'workspace.open': { input: { worktreeId: string }; output: { ok: boolean } }
     'attachment.begin': { input: { name: string; type: string }; output: { id: string } }
     'attachment.chunk': { input: { id: string; index: number; data: string }; output: { ok: boolean; received: number } }
@@ -93,5 +137,7 @@ declare module 'orca' {
   interface PluginPanelEvents {
     /** Posted by the cycle-target commands (Ctrl/⌘+E); the panel rotates its target. */
     'target.cycle': { dir: number }
+    /** Posted whenever a job's stored or live state changes; open panels re-render at once. */
+    'jobs.updated': { jobs: DispatchJob[] }
   }
 }

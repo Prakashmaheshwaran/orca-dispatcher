@@ -26,13 +26,15 @@
 - **Image attachments.** Paste (`⌘V`) or drag screenshots onto the composer; they're saved locally and handed to the agent with the prompt.
 - **Cycle targets fast.** `Ctrl+E` rotates projects → bots → floating and back, globally in Orca; `‹`/`›` buttons do the same in the panel.
 - **Model &amp; reasoning picking** with a searchable model list — no separate server to run.
-- **Optional classifier routing (Jev):** type naturally and a chip suggests the target with confidence; dispatch follows it, manual cycling always overrides (see below).
-- **Dispatch history** with one-click open for worktree jobs.
+- **Optional classifier routing (Jev):** type naturally and a chip suggests the target with confidence; dispatch follows it, manual cycling always overrides (see below). Type `@project` or `@bot` at the start of the prompt to route offline instead.
+- **Live status, everywhere.** Each job shows a live badge (working, waiting, blocked, done); a status-bar item mirrors the counts and desktop notifications fire when a task finishes or needs input.
+- **Dispatch history with row actions:** click a job to reopen its worktree, floating chat or bot chat; Retry failed jobs, Clone or Edit any job, send a Follow-up, or Delete/Clear rows.
 
 | Target | What happens |
 |---|---|
 | Project | New worktree + agent chat starts in the background; you stay put |
-| Bot | Message lands in the bot's Home Chat; replies appear there |
+| Project (existing worktree) | Launches the agent into a worktree you pick — or the current workspace — without closing your terminals |
+| Bot | Message lands in the bot's Home Chat; replies appear there. Project context is attached only when you tick **Attach project context** |
 | Floating window | Agent chat opens in Orca's floating workspace |
 
 ## Install
@@ -69,6 +71,14 @@ itself.
   hide instead — the classifier picks the target (chip shows it with
   confidence) and dispatch uses your default harness + default model.
   Any manual pick or `Ctrl+E` cycle switches back to Manual.
+- **Existing worktrees:** in Manual, a worktree target offers **New
+  worktree** or **Existing worktree** (a project dropdown plus a
+  **Current workspace** shortcut). Existing launches use
+  `orca agent launch --worktree id:<id>` and leave your terminals open.
+- **Per-target defaults:** the agent, model and effort you pick are
+  remembered per project/bot, so switching targets restores them.
+- **Notifications:** toggle **Desktop notifications** in the plugin
+  settings to silence finish/needs-input alerts.
 - Bot dispatches prefer a normal Home-chat message (inline replies); until
   a bot's Home session is learned, they fall back to a Home handoff and
   learn from its reply. Learned mappings live in plugin storage.

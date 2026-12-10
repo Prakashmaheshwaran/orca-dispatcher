@@ -8,7 +8,7 @@ import { appendFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'n
 import { homedir, tmpdir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { AgentT, BotT, DispatchInput, DispatchJob, ModelT, ProjectT } from './protocol'
+import type { AgentT, BotT, DispatchInput, DispatchJob, LiveStateT, ModelT, ProjectT, WorktreeT } from './protocol'
 
 type AnyRec = Record<string, any>
 
@@ -154,7 +154,7 @@ function orcaBin(): string {
 function cleanEnv(extra?: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [k, v] of Object.entries(process.env)) {
-    if (!k.startsWith('ORCA_') && v !== undefined) env[k] = v
+    if (!k.startsWith('ORCA_') && typeof v === 'string') env[k] = v
   }
   return { ...env, ...(extra || {}) }
 }
@@ -352,6 +352,166 @@ async function updateJob(orca: OrcaWorkerApi, jobId: string, fields: Partial<Dis
   const j = jobs.find((x) => x.id === jobId)
   if (j) Object.assign(j, fields)
   await saveJobs(orca)
+  publishJobs(orca, jobs)
+}
+
+/* ---------------- live status: status bar, notifications, panels ---------------- */
+
+const LIVE_STATES: LiveStateT[] = ['working', 'blocked', 'waiting', 'done']
+const STATUS_BAR_ID = 'dispatcher-status'
+let statusBarKey = ''
+const notifiedStates = new Set<string>()
+let lastReconcileAt = 0
+
+/** Tells every open panel the current job list (fire and forget). */
+function publishJobs(orca: OrcaWorkerApi, jobs: DispatchJob[]): void {
+  try {
+    orca.panels.post('jobs.updated', { jobs })
+  } catch {}
+}
+
+function liveCounts(jobs: DispatchJob[]): Record<LiveStateT, number> {
+  const counts: Record<LiveStateT, number> = { working: 0, blocked: 0, waiting: 0, done: 0 }
+  for (const j of jobs) {
+    if (j.liveState && LIVE_STATES.includes(j.liveState)) counts[j.liveState]++
+  }
+  return counts
+}
+
+/** Status bar: active counts while jobs run, "Dispatcher" when idle. */
+async function updateStatusBar(orca: OrcaWorkerApi): Promise<void> {
+  if (!orca.host.has('statusBar.update')) return
+  const counts = liveCounts(await listJobs(orca))
+  const active = counts.working + counts.blocked + counts.waiting
+  const parts: string[] = []
+  if (counts.working) parts.push(counts.working + ' working')
+  if (counts.waiting) parts.push(counts.waiting + ' waiting')
+  if (counts.blocked) parts.push(counts.blocked + ' blocked')
+  const text = active > 0 ? parts.join(' · ') : 'Dispatcher'
+  const tone: 'neutral' | 'accent' | 'warning' = active === 0 ? 'neutral' : counts.blocked || counts.waiting ? 'warning' : 'accent'
+  const tooltip = active > 0 ? 'Dispatcher — ' + parts.join(', ') + ' dispatched task(s)' : 'Dispatcher — live dispatched task status'
+  const key = [text, tone, tooltip].join('|')
+  if (key === statusBarKey) return
+  statusBarKey = key
+  try {
+    await orca.host.call('statusBar.update', { id: STATUS_BAR_ID, text, tone, icon: 'rocket', tooltip })
+  } catch {
+    statusBarKey = ''
+  }
+}
+
+async function notificationsEnabled(orca: OrcaWorkerApi): Promise<boolean> {
+  try {
+    const all = await orca.settings.get()
+    if (all && typeof all === 'object' && 'notifyOnStatus' in all) return (all as AnyRec).notifyOnStatus !== false
+  } catch {}
+  return true
+}
+
+/** Desktop notification on a transition into done/blocked/waiting, once per (job, state). */
+async function notifyJobState(orca: OrcaWorkerApi, job: DispatchJob, state: LiveStateT): Promise<void> {
+  const key = job.id + ':' + state
+  if (notifiedStates.has(key)) return
+  if (!orca.host.has('notifications.show')) return
+  if (!(await notificationsEnabled(orca))) return
+  notifiedStates.add(key)
+  const what = state === 'done' ? 'finished' : state === 'blocked' ? 'needs input' : 'is waiting for you'
+  const title = 'Dispatcher — ' + (job.name || 'task') + ' ' + what
+  const first = String(job.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 140)
+  const body = first || job.botName || job.projectName || job.mode
+  try {
+    await orca.host.call('notifications.show', { title, body })
+  } catch {}
+}
+
+async function setJobLive(orca: OrcaWorkerApi, job: DispatchJob, state: LiveStateT, outcome?: string | null): Promise<boolean> {
+  const sameState = job.liveState === state
+  const sameOutcome = outcome === undefined || job.liveOutcome === outcome
+  if (sameState && sameOutcome) return false
+  job.liveState = state
+  if (outcome !== undefined) job.liveOutcome = outcome
+  await saveJobs(orca)
+  publishJobs(orca, await listJobs(orca))
+  await updateStatusBar(orca)
+  if (state === 'done' || state === 'blocked' || state === 'waiting') await notifyJobState(orca, job, state)
+  return true
+}
+
+/** The tracked job an agent status event belongs to: terminal/session first, then workspace. */
+function jobForStatusEvent(jobs: DispatchJob[], ev: AnyRec): DispatchJob | null {
+  let byWorkspace: DispatchJob | null = null
+  for (const job of jobs) {
+    if (job.status === 'failed') continue
+    const wid = job.worktreeId || ''
+    const handle = job.handle || ''
+    if (handle && ev.terminalId && ev.terminalId === handle) return job
+    if (handle && ev.sessionId && (ev.sessionId === handle || 'orca_session_id:' + ev.sessionId === handle)) return job
+    if (wid && (ev.workspaceListId === wid || ev.workspaceId === wid)) byWorkspace = job
+  }
+  return byWorkspace
+}
+
+function mapLiveState(state: string | undefined | null): LiveStateT | null {
+  if (state === 'working') return 'working'
+  if (state === 'permission' || state === 'blocked') return 'blocked'
+  if (state === 'waiting') return 'waiting'
+  if (state === 'done') return 'done'
+  return null
+}
+
+function handleMatches(handle: string, row: AnyRec): boolean {
+  if (!handle) return false
+  if (row?.terminalId && row.terminalId === handle) return true
+  if (row?.sessionId && (row.sessionId === handle || 'orca_session_id:' + row.sessionId === handle)) return true
+  if (row?.handle && row.handle === handle) return true
+  return false
+}
+
+/** Mirrors Orca's workspace/agent status onto tracked jobs; throttled, and never fatal. */
+async function reconcileLiveStatus(orca: OrcaWorkerApi, force = false): Promise<void> {
+  const now = Date.now()
+  if (!force && now - lastReconcileAt < 5000) return
+  lastReconcileAt = now
+  const jobs = await listJobs(orca)
+  const tracked = jobs.filter((j) => j.status !== 'failed')
+  if (!tracked.length) return
+  let changed = false
+  if (orca.host.has('workspace.list')) {
+    try {
+      const res: AnyRec = await orca.host.call('workspace.list', { includeStatus: true })
+      const rows: AnyRec[] = Array.isArray(res?.workspaces) ? res.workspaces : []
+      for (const job of tracked) {
+        if (!job.worktreeId) continue
+        const row = rows.find((r) => r?.id === job.worktreeId)
+        const state = mapLiveState(row?.status?.state)
+        if (!state || state === job.liveState) continue
+        job.liveState = state
+        changed = true
+        if (state === 'done' || state === 'blocked' || state === 'waiting') await notifyJobState(orca, job, state)
+      }
+    } catch {}
+  }
+  if (orca.host.has('agents.list')) {
+    try {
+      const res: AnyRec = await orca.host.call('agents.list')
+      const rows: AnyRec[] = Array.isArray(res?.agents) ? res.agents : []
+      for (const job of tracked) {
+        const handle = job.handle || ''
+        if (!handle) continue
+        const row = rows.find((r) => handleMatches(handle, r))
+        const state = mapLiveState(row?.state)
+        if (!state || state === job.liveState) continue
+        job.liveState = state
+        changed = true
+        if (state === 'done' || state === 'blocked' || state === 'waiting') await notifyJobState(orca, job, state)
+      }
+    } catch {}
+  }
+  if (changed) {
+    await saveJobs(orca)
+    publishJobs(orca, jobs)
+    await updateStatusBar(orca)
+  }
 }
 
 /* ---------------- seeded shell cleanup ---------------- */
@@ -513,6 +673,10 @@ function modelAttempts(job: DispatchJob): { mdl?: string; eff?: string; note: st
 }
 
 async function doWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
+  if (job.existingWorktree && job.worktreeId) {
+    await doExistingWorktree(orca, job, agentPrompt)
+    return
+  }
   if (!job.modelId) {
     const args = [
       'worktree', 'create',
@@ -589,6 +753,40 @@ async function doWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: st
   })
 }
 
+async function doExistingWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
+  const wid = String(job.worktreeId || '')
+  let lastError = ''
+  for (const att of modelAttempts(job)) {
+    const args = ['agent', 'launch', '--agent', job.agent!, '--worktree', 'id:' + wid]
+    if (att.mdl) {
+      args.push('--model', att.mdl)
+      if (att.eff) args.push('--effort', att.eff)
+    }
+    args.push('--prompt', agentPrompt, '--json')
+    const r = await runOrca(args, { timeoutMs: 300000 })
+    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) {
+      const result = r.parsed.result || r.parsed
+      // Never close the worktree's existing terminals: the person is working there.
+      await updateJob(orca, job.id, {
+        status: 'dispatched',
+        worktreeId: wid,
+        handle: launchHandleFrom(result) || null,
+        surface: dig(result, 'launch', 'outcome', 'kind') || dig(result, 'outcome', 'kind') || null,
+        note: 'existing worktree · ' + att.note,
+        error: null
+      })
+      return
+    }
+    lastError = orcaError(r.parsed, r.stdout, r.stderr, r.rc)
+    if (r.rc === 124) break
+  }
+  await updateJob(orca, job.id, {
+    status: 'failed',
+    worktreeId: wid,
+    error: 'existing worktree, but agent launch failed: ' + lastError
+  })
+}
+
 async function doFloating(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
   let lastError = ''
   for (const att of modelAttempts(job)) {
@@ -617,6 +815,13 @@ async function doFloating(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: st
   await updateJob(orca, job.id, { status: 'failed', error: lastError })
 }
 
+/** The body a bot receives: the prompt, optionally prefixed with explicit project context. */
+export function botDispatchBody(prompt: string, projectName: string | null, projectId?: string | null): string {
+  if (!projectId) return prompt
+  const label = projectName || projectId
+  return 'Project context: ' + label + ' (' + projectId + ')\n\n' + prompt
+}
+
 async function doBot(orca: OrcaWorkerApi, job: DispatchJob, bodyText: string): Promise<void> {
   const homeSid = job.botId ? await botHomeSession(orca, job.botId, job.botName || '') : null
   if (homeSid) {
@@ -630,6 +835,7 @@ async function doBot(orca: OrcaWorkerApi, job: DispatchJob, bodyText: string): P
         status: 'dispatched',
         handle: result.requestId || findFirst(result, 'requestId') || result.id || null,
         surface: 'home-chat',
+        botChatId: 'orca_session_id:' + homeSid,
         note: 'normal message to Home chat',
         error: null
       })
@@ -779,6 +985,20 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
   if (input.projectId && !projById.has(String(input.projectId))) {
     throw new Error('unknown project: ' + input.projectId)
   }
+  const existingWid = mode === 'worktree' && typeof input.worktreeId === 'string' ? input.worktreeId.trim() : ''
+  if (existingWid) {
+    let known: WorktreeT[] | null = null
+    try {
+      known = await listWorktreeRows(orca)
+    } catch {}
+    if (known && known.length) {
+      const row = known.find((w) => w.id === existingWid)
+      if (!row) throw new Error('unknown worktree: ' + existingWid)
+      if (row.projectId && input.projectId && row.projectId !== input.projectId) {
+        throw new Error('worktree ' + existingWid + ' is not in project ' + input.projectId)
+      }
+    }
+  }
 
   const baseSlug = slugify(String((input as any).name || '').trim() || prompt.split('\n')[0])
   const now = new Date()
@@ -799,12 +1019,16 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
     prompt,
     status: 'dispatching',
     createdAt: now.toISOString(),
-    worktreeId: null,
+    worktreeId: existingWid || null,
     handle: null,
     surface: null,
     note: null,
     error: null,
-    attachments: []
+    attachments: [],
+    liveState: null,
+    liveOutcome: null,
+    botChatId: null,
+    existingWorktree: !!existingWid
   } as DispatchJob
 
   let agentPrompt = prompt
@@ -824,9 +1048,8 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
     job.botId = bot.id
     job.botName = bot.name
     job.agent = bot.agent
-    botBody = input.projectId
-      ? 'Project context: ' + job.projectName + ' (' + input.projectId + ')\n\n' + agentPrompt
-      : agentPrompt
+    // Project context is opt-in: only an explicit projectId from the panel is attached.
+    botBody = botDispatchBody(agentPrompt, job.projectName, input.projectId)
   } else {
     const agents = await fetchAgents()
     const agentIds = agents.map((a) => a.id)
@@ -854,6 +1077,7 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
   const jobs = await listJobs(orca)
   jobs.push(job)
   await saveJobs(orca)
+  publishJobs(orca, jobs)
 
   void (async () => {
     try {
@@ -865,6 +1089,205 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
     }
   })()
   return { job: { ...job } }
+}
+
+/* ---------------- worktrees, open, follow-up, delete ---------------- */
+
+/** Worktrees the panel can target, from Orca's workspace list (falling back to the CLI). */
+async function listWorktreeRows(orca: OrcaWorkerApi): Promise<WorktreeT[]> {
+  if (orca.host.has('workspace.list')) {
+    try {
+      const res: AnyRec = await orca.host.call('workspace.list', { includeStatus: true })
+      const rows: AnyRec[] = (Array.isArray(res?.workspaces) ? res.workspaces : []).filter(
+        (w) => w?.id && (w.kind === 'worktree' || typeof w.kind !== 'string')
+      )
+      if (rows.length) {
+        return rows.map((w) => ({
+          id: String(w.id),
+          name: String(w.name || w.branch || w.path || w.id),
+          projectId: w.projectId ? String(w.projectId) : null,
+          branch: w.branch ? String(w.branch).replace(/^refs\/heads\//, '') : null,
+          path: w.path ? String(w.path) : null
+        }))
+      }
+    } catch {}
+  }
+  const { rc, parsed, stdout, stderr } = await runOrca(['worktree', 'list', '--json'], { timeoutMs: 60000 })
+  if (rc !== 0 || !parsed) throw new Error('orca worktree list failed: ' + (stderr || stdout || rc))
+  const rows: AnyRec[] = dig(parsed, 'result', 'worktrees') || []
+  return rows
+    .filter((w) => w?.id && !w.isArchived)
+    .map((w) => ({
+      id: String(w.id),
+      name: String(w.displayName || (w.branch ? String(w.branch).replace(/^refs\/heads\//, '') : '') || w.path || w.id),
+      projectId: w.projectId ? String(w.projectId) : null,
+      branch: w.branch ? String(w.branch).replace(/^refs\/heads\//, '') : null,
+      path: w.path ? String(w.path) : null,
+      isMain: !!w.isMainWorktree
+    }))
+}
+
+async function activeBotChat(botName: string): Promise<string | null> {
+  const { rc, parsed } = await runOrca(['bot', 'chats', '--bot', botName, '--json'], { timeoutMs: 60000 })
+  if (rc !== 0 || !parsed) return null
+  const chats: AnyRec[] = (dig(parsed, 'result', 'chats') || []).filter((c: AnyRec) => c?.id && !c.closed)
+  const home = chats.find((c) => c.home) || chats[0]
+  return home ? String(home.id) : null
+}
+
+/** Open any dispatched job: its worktree, floating chat, or bot chat. */
+async function openJob(orca: OrcaWorkerApi, input: { id?: string; worktreeId?: string }): Promise<{ ok: boolean }> {
+  const jobs = await listJobs(orca)
+  const job = input?.id ? jobs.find((j) => j.id === String(input.id)) : undefined
+  if (input?.id && !job) throw new Error('unknown job: ' + input.id)
+  const mode = job ? job.mode : input?.worktreeId ? 'worktree' : ''
+  if (mode === 'worktree') {
+    const wid = job?.worktreeId || input?.worktreeId
+    if (!wid) throw new Error('this job has no worktree to open')
+    const { rc, parsed, stdout, stderr } = await runOrca(['worktree', 'activate', '--worktree', 'id:' + wid, '--json'], {
+      timeoutMs: 120000
+    })
+    if (rc !== 0 || !parsed || parsed.ok === false) throw new Error(orcaError(parsed, stdout, stderr, rc))
+    return { ok: true }
+  }
+  if (mode === 'floating') {
+    const handle = job?.handle || ''
+    if (handle.startsWith('term_')) {
+      const { rc, parsed } = await runOrca(['terminal', 'switch', '--terminal', handle, '--json'], { timeoutMs: 60000 })
+      if (rc === 0 && parsed && parsed.ok !== false) return { ok: true }
+    }
+    if (orca.host.has('commands.run')) {
+      try {
+        await orca.host.call('commands.run', { action: 'floatingWorkspace.maximize' })
+        return { ok: true }
+      } catch {}
+    }
+    const { rc, parsed, stdout, stderr } = await runOrca(
+      ['worktree', 'activate', '--worktree', 'id:global-floating-terminal', '--json'],
+      { timeoutMs: 120000 }
+    )
+    if (rc !== 0 || !parsed || parsed.ok === false) throw new Error(orcaError(parsed, stdout, stderr, rc))
+    return { ok: true }
+  }
+  if (mode === 'bot') {
+    let botName = job?.botName || ''
+    if (!botName && job?.botId) {
+      try {
+        botName = (await fetchBots()).find((b) => b.id === job.botId)?.name || ''
+      } catch {}
+    }
+    let chatId = job?.botChatId || null
+    if (!chatId && job?.botId) {
+      const homeSid = await botHomeSession(orca, job.botId, botName).catch(() => null)
+      if (homeSid) chatId = 'orca_session_id:' + homeSid
+    }
+    if (!chatId && botName) chatId = await activeBotChat(botName)
+    if (!chatId) throw new Error('no open chat found for ' + (botName || 'this bot'))
+    if (job && job.botChatId !== chatId) await updateJob(orca, job.id, { botChatId: chatId })
+    const args = ['bot', 'chats', 'open', chatId]
+    if (botName) args.push('--bot', botName)
+    args.push('--focus', '--json')
+    const { rc, parsed, stdout, stderr } = await runOrca(args, { timeoutMs: 60000 })
+    if (rc !== 0 || !parsed || parsed.ok === false) throw new Error(orcaError(parsed, stdout, stderr, rc))
+    return { ok: true }
+  }
+  throw new Error('this job has nothing to open')
+}
+
+async function botFollowup(orca: OrcaWorkerApi, job: DispatchJob, text: string): Promise<string> {
+  const botName = job.botName || ''
+  const homeSid = job.botId ? await botHomeSession(orca, job.botId, botName).catch(() => null) : null
+  const chatId = job.botChatId || (homeSid ? 'orca_session_id:' + homeSid : '')
+  if (chatId) {
+    const sid = chatId.replace(/^chat:/, '').replace(/^orca_session_id:/, '')
+    const r = await runOrca(['agent', 'send', 'orca_session_id:' + sid, text, '--json'], { timeoutMs: 120000 })
+    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) {
+      if (homeSid && job.botChatId !== chatId) await updateJob(orca, job.id, { botChatId: chatId })
+      return 'bot chat'
+    }
+    if (r.rc === 124) throw new Error('follow-up to the bot chat timed out (the message may have landed)')
+  }
+  const attempts: { from?: string; note: string }[] = []
+  const dispatcher = await ensureDispatcher(orca)
+  if (dispatcher) attempts.push({ from: dispatcher, note: 'bot via dispatcher' })
+  attempts.push({ note: 'bot via launching session' })
+  let lastError = ''
+  for (const att of attempts) {
+    const args = [
+      'orchestration', 'send',
+      '--to', 'bot:' + (job.botId || botName),
+      '--type', 'handoff',
+      '--subject', job.name || 'Follow-up',
+      '--body', text
+    ]
+    if (att.from) args.push('--from', att.from)
+    args.push('--json')
+    const r = await runOrca(args, { timeoutMs: 180000, cleanEnv: !!att.from })
+    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) return att.note
+    lastError = orcaError(r.parsed, r.stdout, r.stderr, r.rc)
+    if (att.from && r.rc !== 124) continue
+    break
+  }
+  throw new Error(lastError || 'the bot did not accept the follow-up')
+}
+
+/** Sends a follow-up into the dispatched job's chat session, terminal or bot chat. */
+async function followupJob(orca: OrcaWorkerApi, input: { id: string; text: string }): Promise<{ ok: boolean; via: string }> {
+  const text = String(input?.text || '').trim()
+  if (!text) throw new Error('follow-up message is empty')
+  if (text.length > 4000) throw new Error('follow-up message is too long (max 4000 chars)')
+  const job = (await listJobs(orca)).find((j) => j.id === String(input?.id || ''))
+  if (!job) throw new Error('unknown job: ' + input?.id)
+  if (job.mode === 'bot') return { ok: true, via: await botFollowup(orca, job, text) }
+  const handle = job.handle || ''
+  const wid = job.worktreeId || ''
+  if (wid && !handle.startsWith('term_')) {
+    const { rc, parsed } = await runOrca(['agent', 'list', '--worktree', 'id:' + wid, '--json'], { timeoutMs: 60000 })
+    if (rc === 0 && parsed) {
+      const rows: AnyRec[] = (dig(parsed, 'result', 'agents') || []).filter((a: AnyRec) => a?.orcaSessionId)
+      const bare = handle.replace(/^orca_session_id:/, '')
+      const row =
+        rows.find((a) => a.orcaSessionId === bare || 'orca_session_id:' + a.orcaSessionId === handle) ||
+        rows.find((a) => a.kind === 'chat') ||
+        rows[0]
+      if (row) {
+        const r = await runOrca(['agent', 'send', 'orca_session_id:' + row.orcaSessionId, text, '--json'], { timeoutMs: 120000 })
+        if (r.rc === 0 && r.parsed && r.parsed.ok !== false) return { ok: true, via: 'chat session' }
+        if (r.rc === 124) throw new Error('follow-up timed out (the message may have landed)')
+      }
+    }
+  }
+  if (handle) {
+    const r = await runOrca(
+      ['orchestration', 'send', '--to', handle, '--type', 'handoff', '--subject', job.name || 'Follow-up', '--body', text, '--json'],
+      { timeoutMs: 120000 }
+    )
+    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) return { ok: true, via: 'terminal handoff' }
+    throw new Error(orcaError(r.parsed, r.stdout, r.stderr, r.rc))
+  }
+  throw new Error('no chat or terminal found for this job')
+}
+
+async function deleteJobs(orca: OrcaWorkerApi, input: { id?: string; mode?: 'failed' | 'all' }): Promise<{ jobs: DispatchJob[]; removed: number }> {
+  const jobs = await listJobs(orca)
+  let next: DispatchJob[]
+  if (input?.id) {
+    const id = String(input.id)
+    next = jobs.filter((j) => j.id !== id)
+    if (next.length === jobs.length) throw new Error('unknown job: ' + id)
+  } else if (input?.mode === 'failed') {
+    next = jobs.filter((j) => j.status !== 'failed')
+  } else if (input?.mode === 'all') {
+    next = []
+  } else {
+    throw new Error('jobs.delete needs an id or a mode (failed or all)')
+  }
+  const removed = jobs.length - next.length
+  jobsCache = next
+  await saveJobs(orca)
+  publishJobs(orca, next)
+  await updateStatusBar(orca)
+  return { jobs: next, removed }
 }
 
 /* ---------------- classifier routing ---------------- */
@@ -1156,6 +1579,12 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  // Fresh process state: re-read jobs from storage and reset live-status bookkeeping.
+  jobsCache = null
+  statusBarKey = ''
+  notifiedStates.clear()
+  lastReconcileAt = 0
+
   // Ctrl+E / Ctrl+Shift+E rotate the panel's target without opening it.
   orca.commands.register('dispatch.cycleNext', async () => {
     orca.panels.post('target.cycle', { dir: 1 })
@@ -1164,6 +1593,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('dispatch.cyclePrev', async () => {
     orca.panels.post('target.cycle', { dir: -1 })
     return 'Previous dispatch target'
+  })
+
+  // Live status for dispatched jobs, straight from Orca's agent events.
+  orca.events.on('agent.status.changed', async (payload) => {
+    try {
+      const job = jobForStatusEvent(await listJobs(orca), payload as AnyRec)
+      if (!job) return
+      const state = mapLiveState(payload?.mainAgent?.state || payload?.state)
+      if (!state) return
+      const outcome = payload?.mainAgent?.outcome ?? null
+      await setJobLive(orca, job, state, outcome)
+    } catch (e: any) {
+      orca.log('agent.status.changed: ' + String(e?.message || e))
+    }
   })
 
   orca.panels.handle('targets.get', async () => {
@@ -1175,7 +1618,35 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('models.get', async ({ agent }: { agent: string }) => ({ models: await fetchModels(agent) }))
 
-  orca.panels.handle('jobs.get', async () => ({ jobs: await listJobs(orca) }))
+  orca.panels.handle('jobs.get', async () => {
+    try {
+      await reconcileLiveStatus(orca)
+    } catch {}
+    return { jobs: await listJobs(orca) }
+  })
+
+  orca.panels.handle('worktrees.get', async () => {
+    let worktrees: WorktreeT[] = []
+    try {
+      worktrees = await listWorktreeRows(orca)
+    } catch {}
+    let currentWorkspaceId: string | null = null
+    if (orca.host.has('workspace.readContext')) {
+      try {
+        const ctx: AnyRec | null = await orca.host.call('workspace.readContext')
+        currentWorkspaceId = ctx?.workspaceId ? String(ctx.workspaceId) : null
+      } catch {}
+    }
+    return { worktrees, currentWorkspaceId }
+  })
+
+  orca.panels.handle('dispatch.send', async (input: DispatchInput) => dispatchSend(orca, input))
+
+  orca.panels.handle('job.open', async (input: { id?: string; worktreeId?: string }) => openJob(orca, input))
+
+  orca.panels.handle('job.followup', async (input: { id: string; text: string }) => followupJob(orca, input))
+
+  orca.panels.handle('jobs.delete', async (input: { id?: string; mode?: 'failed' | 'all' }) => deleteJobs(orca, input))
 
   orca.panels.handle('dispatch.send', async (input: DispatchInput) => dispatchSend(orca, input))
 
@@ -1237,14 +1708,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     return routerSummary(await routerConfig(orca), await cleanupConfig(orca))
   })
 
-  orca.panels.handle('workspace.open', async ({ worktreeId }: { worktreeId: string }) => {
-    const { rc, parsed, stdout, stderr } = await runOrca(
-      ['worktree', 'activate', '--worktree', 'id:' + worktreeId, '--json'],
-      { timeoutMs: 120000 }
-    )
-    if (rc !== 0 || !parsed || parsed.ok === false) {
-      throw new Error(orcaError(parsed, stdout, stderr, rc))
-    }
-    return { ok: true }
-  })
+  orca.panels.handle('workspace.open', async ({ worktreeId }: { worktreeId: string }) => openJob(orca, { worktreeId }))
+
+  // Live status on startup: status bar first, then mirror workspaces/agents Orca already knows.
+  void updateStatusBar(orca).catch(() => {})
+  void reconcileLiveStatus(orca, true).catch(() => {})
 }

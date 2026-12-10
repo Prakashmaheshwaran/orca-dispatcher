@@ -119,6 +119,43 @@
       .jobTitle { font-size: 13px; word-break: break-all; }
       .jobMeta { font-size: 11.5px; margin-top: 2px; color: color-mix(in srgb, currentColor 55%, transparent); }
       .foot { margin-top: 14px; }
+      .jobsHeadActions { display: flex; gap: 6px; align-items: center; }
+      .xsBtn { padding: 3px 9px; font-size: 11.5px; border-radius: 8px; }
+      .statusBadge {
+        display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 999px;
+        font-size: 10px; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; vertical-align: middle;
+        background: color-mix(in srgb, currentColor 14%, transparent);
+        color: color-mix(in srgb, currentColor 72%, transparent);
+      }
+      .statusBadge.ok { background: #1f5f33; color: #b7f7c9; }
+      .statusBadge.busy { background: #243b6b; color: #bcd0ff; }
+      .statusBadge.warn { background: #6b4d12; color: #ffdd95; }
+      .statusBadge.bad { background: #5f2626; color: #ffc9c9; }
+      .jobMain { display: flex; gap: 10px; flex: 1; min-width: 0; text-align: left; align-items: flex-start; padding: 0; }
+      .jobActions { display: flex; gap: 3px; flex: none; align-items: flex-start; opacity: .5; }
+      .jobRow:hover .jobActions, .jobRow:focus-within .jobActions { opacity: 1; }
+      .jobAction { padding: 2px 7px; border-radius: 7px; font-size: 11px; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); }
+      .jobAction:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+      .jobAction.danger:hover { background: #4a1c1c; border-color: #7a3030; color: #ffc9c9; }
+      .followupBox { display: flex; gap: 6px; width: 100%; margin-top: 6px; }
+      .followupBox input { flex: 1; padding: 6px 9px; }
+      .subRow { margin-top: 8px; }
+      .subSeg { display: flex; gap: 4px; padding: 3px; width: fit-content; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 999px; background: color-mix(in srgb, currentColor 7%, transparent); }
+      .subSeg .segBtn { padding: 4px 11px; font-size: 12px; }
+      .botCtx { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+      .botCtx select { width: auto; flex: 1; min-width: 120px; padding: 5px 8px; font-size: 12px; }
+      .checkboxRow { display: flex; gap: 6px; align-items: center; font-size: 12px; white-space: nowrap; }
+      .checkboxRow input { width: auto; margin: 0; }
+      .composer { position: relative; }
+      .mentionPop {
+        position: absolute; left: 12px; right: 12px; bottom: calc(100% - 6px); z-index: 70;
+        background: #1c1d21; border: 1px solid #2e2f36; border-radius: 12px;
+        box-shadow: 0 14px 38px rgba(0,0,0,.55); padding: 6px; color: #ececf1;
+      }
+      .mentionPop[hidden] { display: none; }
+      .mentionPop .pickRow.sel { background: rgba(255,255,255,.14); }
+      .mentionChip { border-color: color-mix(in srgb, #4f7cff 55%, transparent); }
+      .mentionChip .at { color: #8fb0ff; font-weight: 600; }
     </style>
   </head>
   <body>
@@ -149,6 +186,24 @@
       <img id="routeChipIcon" alt="" hidden />
       <span id="routeChipText"></span>
       <button type="button" class="routeChipClear" id="routeChipClear" title="Clear suggestion">×</button>
+    </div>
+
+    <div id="worktreeRow" class="subRow" style="display:none">
+      <div class="subSeg" id="wtSeg">
+        <button type="button" class="segBtn" id="wtNewBtn">New worktree</button>
+        <button type="button" class="segBtn" id="wtExistingBtn">Existing worktree</button>
+      </div>
+      <div id="wtPickerRow" style="display:none; margin-top:6px">
+        <div class="rowFlex" style="align-items:center">
+          <select id="wtSelect" title="Worktrees in this project"></select>
+          <button type="button" class="ghostBtn xsBtn" id="wtCurrentBtn" hidden>Current workspace</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="botContextRow" class="botCtx" style="display:none">
+      <label class="checkboxRow"><input type="checkbox" id="attachCtxChk" /> Attach project context</label>
+      <select id="attachCtxSelect" style="display:none" title="Project context sent with the bot message"></select>
     </div>
 
     <details id="modelDetails">
@@ -243,13 +298,25 @@
 
     <div class="composer" id="composer">
       <div class="attChips" id="attChips"></div>
-      <textarea id="prompt" rows="4" placeholder="Describe the task… (⌘V paste images)"></textarea>
-      <div class="hintRow muted xs">⏎ dispatch · ⇧⏎ new line</div>
+      <div class="mentionPop" id="mentionPop" hidden><div class="pickList" id="mentionList"></div></div>
+      <textarea id="prompt" rows="4" placeholder="Describe the task… (@target to route, ⌘V paste images)"></textarea>
+      <div id="mentionChip" class="routeChip mentionChip" hidden>
+        <span id="mentionChipText"></span>
+        <button type="button" class="routeChipClear" id="mentionChipClear" title="Remove @target routing">×</button>
+      </div>
+      <div class="hintRow muted xs">⏎ dispatch · ⇧⏎ new line · @target routes offline</div>
     </div>
     <div class="errorBox" id="errorBox"></div>
     <button class="dispatchBtn" id="dispatchBtn" disabled>Dispatch</button>
 
-    <div class="jobsHead"><h2>DISPATCHED</h2><span class="countBadge" id="jobCount">0</span></div>
+    <div class="jobsHead">
+      <h2>DISPATCHED</h2>
+      <div class="jobsHeadActions">
+        <button type="button" class="ghostBtn xsBtn" id="clearFailedBtn" title="Remove failed jobs from the list">Clear failed</button>
+        <button type="button" class="ghostBtn xsBtn" id="clearAllBtn" title="Remove every job from the list">Clear all</button>
+        <span class="countBadge" id="jobCount">0</span>
+      </div>
+    </div>
     <div class="jobsFilter">
       <input id="jobFilter" type="search" placeholder="Filter dispatched… (name, bot, project, prompt)" />
       <div class="jobKindSeg" id="jobKindSeg">
@@ -273,6 +340,19 @@
       let agentId = '', modelId = '', effort = 'default'
       let attachments = [], busy = false
       let jobKindFilter = 'all', jobLimit = 15
+      // Per-target (agent, model, effort) defaults, persisted in od.selection.
+      let perTargetConfig = {}
+      // Existing-worktree targeting.
+      let worktrees = [], currentWorkspaceId = null, worktreesLoadedAt = 0
+      let worktreeMode = 'new', existingWorktreeId = ''
+      // Bot project context is opt-in (bug fix: never leak a project silently).
+      let attachProjectContext = false, attachProjectId = ''
+      // Inline @target routing in the composer.
+      let mention = null, mentionMatches = [], mentionIndex = 0, mentionOpen = false
+      // Monotonic guard so a stale classifier answer never wins.
+      let classifySeq = 0
+      let followupFor = null
+      let followupDraft = {}
 
       function initials(name) {
         return String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?'
@@ -307,25 +387,66 @@
         list.push({ value: 'floating', label: 'Floating window', kind: 'floating', ref: null })
         return list
       }
+      function currentTargetKey() {
+        if (sel.mode === 'bot') return 'bot:' + sel.botId
+        if (sel.mode === 'floating') return 'floating'
+        return 'project:' + sel.projectId
+      }
+      function snapshotTargetConfig() {
+        const key = currentTargetKey()
+        if (!key || key.endsWith(':')) return
+        perTargetConfig[key] = { agentId, modelId, effort }
+      }
+      async function applyTargetConfig(key) {
+        const cfg = perTargetConfig[key]
+        if (!cfg) return
+        const nextAgent = cfg.agentId && agents.some((a) => a.id === cfg.agentId) ? cfg.agentId : agentId
+        if (nextAgent !== agentId) {
+          agentId = nextAgent
+          await loadModels(agentId)
+        }
+        const model = models.find((m) => m.id === cfg.modelId)
+        modelId = model ? cfg.modelId : ''
+        effort = model && model.efforts.some((e) => e.value === cfg.effort) ? cfg.effort : 'default'
+        renderAgents()
+        renderModels()
+        saveSel()
+      }
       function cycleTarget(dir) {
         setRouteMode('manual')
         const list = targetListAll().filter((t) => !t.disabled)
         if (!list.length) return
-        const curVal = sel.mode === 'bot' ? 'bot:' + sel.botId : sel.mode === 'floating' ? 'floating' : 'project:' + sel.projectId
+        const curVal = currentTargetKey()
         let cur = list.findIndex((t) => t.value === curVal)
         if (cur < 0) cur = 0
-        applyTargetValue(list[(cur + dir + list.length) % list.length].value)
+        void applyTargetValue(list[(cur + dir + list.length) % list.length].value)
       }
-      function applyTargetValue(v) {
+      async function applyTargetValue(v) {
+        const prevKey = currentTargetKey()
+        snapshotTargetConfig()
         setRouteMode('manual')
         if (v === 'floating') sel = { ...sel, mode: 'floating' }
-        else if (v.startsWith('bot:')) sel = { ...sel, mode: 'bot', botId: v.slice(4) }
+        else if (v === 'bot' || v.startsWith('bot:')) sel = { ...sel, mode: 'bot', botId: v === 'bot' ? sel.botId : v.slice(4) }
         else if (v.startsWith('project:')) sel = { ...sel, mode: 'worktree', projectId: v.slice(8) }
         saveSel()
         renderTarget()
+        await loadWorktrees(false)
+        if (currentTargetKey() !== prevKey) await applyTargetConfig(currentTargetKey())
+        renderTarget()
       }
       async function saveSel() {
-        try { await orca.storage.set('od.selection', { ...sel, agentId, modelId, effort, routeMode }) } catch {}
+        try {
+          await orca.storage.set('od.selection', {
+            ...sel,
+            agentId,
+            modelId,
+            effort,
+            routeMode,
+            perTargetConfig,
+            worktreeMode,
+            existingWorktreeId
+          })
+        } catch {}
       }
       async function loadSel() {
         try {
@@ -338,6 +459,11 @@
             if (typeof v.modelId === 'string') modelId = v.modelId
             if (typeof v.effort === 'string') effort = v.effort
             if (v.routeMode === 'auto' || v.routeMode === 'manual') routeMode = v.routeMode
+            if (v.perTargetConfig && typeof v.perTargetConfig === 'object' && !Array.isArray(v.perTargetConfig)) {
+              perTargetConfig = v.perTargetConfig
+            }
+            if (v.worktreeMode === 'existing' || v.worktreeMode === 'new') worktreeMode = v.worktreeMode
+            if (typeof v.existingWorktreeId === 'string') existingWorktreeId = v.existingWorktreeId
           }
         } catch {}
       }
@@ -408,6 +534,8 @@
           slot.textContent = '?'
           $('targetName').textContent = 'Choose a target'
           $('summaryLine').textContent = ''
+          renderWorktreeRow()
+          renderBotContext(null)
           return
         }
         if (s.type === 'floating') {
@@ -425,7 +553,80 @@
         }
         const isBot = s.type === 'bot'
         $('modelDetails').style.display = isBot ? 'none' : ''
+        renderWorktreeRow()
+        renderBotContext(s)
         syncDispatchBtn()
+      }
+      function projectWorktrees() {
+        const pid = sel.projectId
+        if (!pid) return []
+        return worktrees.filter((w) => !w.projectId || w.projectId === pid)
+      }
+      async function loadWorktrees(force) {
+        if (!force && worktrees.length && Date.now() - worktreesLoadedAt < 60000) {
+          renderWorktreeRow()
+          return
+        }
+        try {
+          const out = await orca.plugin.request('worktrees.get')
+          worktrees = out.worktrees || []
+          currentWorkspaceId = out.currentWorkspaceId || null
+          worktreesLoadedAt = Date.now()
+        } catch {}
+        renderWorktreeRow()
+      }
+      function renderWorktreePicker() {
+        const select = $('wtSelect')
+        select.replaceChildren()
+        const list = projectWorktrees()
+        if (!list.length) {
+          const op = document.createElement('option')
+          op.value = ''
+          op.textContent = worktreesLoadedAt ? 'No worktrees found in this project' : 'Loading worktrees…'
+          select.appendChild(op)
+          existingWorktreeId = ''
+        } else {
+          if (!list.some((w) => w.id === existingWorktreeId)) existingWorktreeId = list[0].id
+          list.forEach((w) => {
+            const op = document.createElement('option')
+            op.value = w.id
+            op.textContent = w.name + (w.branch && w.branch !== w.name ? ' · ' + w.branch : '') + (w.id === currentWorkspaceId ? ' · current' : '')
+            select.appendChild(op)
+          })
+          select.value = existingWorktreeId
+        }
+        const cur = currentWorkspaceId ? list.find((w) => w.id === currentWorkspaceId) : null
+        $('wtCurrentBtn').hidden = !cur
+      }
+      function renderWorktreeRow() {
+        const row = $('worktreeRow')
+        const show = routeMode === 'manual' && sel.mode === 'worktree' && !!sel.projectId
+        row.style.display = show ? '' : 'none'
+        if (!show) return
+        $('wtNewBtn').classList.toggle('active', worktreeMode !== 'existing')
+        $('wtExistingBtn').classList.toggle('active', worktreeMode === 'existing')
+        $('wtPickerRow').style.display = worktreeMode === 'existing' ? '' : 'none'
+        if (worktreeMode === 'existing') {
+          if (!worktreesLoadedAt) void loadWorktrees(true)
+          renderWorktreePicker()
+        }
+      }
+      function renderBotContext(s) {
+        const show = routeMode === 'manual' && s && s.type === 'bot'
+        $('botContextRow').style.display = show ? '' : 'none'
+        if (!show) return
+        const select = $('attachCtxSelect')
+        select.replaceChildren()
+        projects.forEach((p) => {
+          const op = document.createElement('option')
+          op.value = p.id
+          op.textContent = p.displayName
+          select.appendChild(op)
+        })
+        if (!attachProjectId || !projects.some((p) => p.id === attachProjectId)) attachProjectId = sel.projectId || (projects[0] ? projects[0].id : '')
+        if (attachProjectId) select.value = attachProjectId
+        $('attachCtxChk').checked = attachProjectContext
+        select.style.display = attachProjectContext ? '' : 'none'
       }
       function renderBrowse() {
         const q = $('targetFilter').value.trim().toLowerCase()
@@ -575,6 +776,118 @@
           })
         }
       }
+      function jobLiveLabel(j) {
+        if (j.status === 'failed') return { label: 'failed', cls: 'bad' }
+        if (j.status === 'dispatching') return { label: 'dispatching', cls: 'busy' }
+        if (j.liveState === 'done') return { label: 'done', cls: 'ok' }
+        if (j.liveState === 'working') return { label: 'working', cls: 'busy' }
+        if (j.liveState === 'waiting') return { label: 'waiting', cls: 'warn' }
+        if (j.liveState === 'blocked') return { label: 'blocked', cls: 'warn' }
+        return { label: j.status || 'dispatched', cls: '' }
+      }
+      function jobCanOpen(j) {
+        return j.mode === 'bot' || j.mode === 'floating' || !!j.worktreeId
+      }
+      async function openJob(j) {
+        try {
+          await orca.plugin.request('job.open', { id: j.id })
+        } catch (e) {
+          setError(e && e.message ? e.message : String(e))
+        }
+      }
+      function actionBtn(label, title, onPress, danger) {
+        const b = document.createElement('button')
+        b.type = 'button'
+        b.className = 'jobAction' + (danger ? ' danger' : '')
+        b.textContent = label
+        b.title = title
+        b.addEventListener('click', (e) => {
+          e.stopPropagation()
+          onPress()
+        })
+        return b
+      }
+      async function deleteJob(j) {
+        try {
+          const out = await orca.plugin.request('jobs.delete', { id: j.id })
+          jobs = out.jobs || []
+          if (followupFor === j.id) followupFor = null
+          renderJobs()
+        } catch (e) {
+          setError(e && e.message ? e.message : String(e))
+        }
+      }
+      async function clearJobs(mode) {
+        try {
+          const out = await orca.plugin.request('jobs.delete', { mode })
+          jobs = out.jobs || []
+          followupFor = null
+          renderJobs()
+        } catch (e) {
+          setError(e && e.message ? e.message : String(e))
+        }
+      }
+      async function sendFollowup(j, text) {
+        const value = String(text || '').trim()
+        if (!value) return
+        try {
+          const out = await orca.plugin.request('job.followup', { id: j.id, text: value })
+          followupFor = null
+          setError('')
+          j.note = 'follow-up sent · ' + ((out && out.via) || 'ok')
+          renderJobs()
+        } catch (e) {
+          setError(e && e.message ? e.message : String(e))
+        }
+      }
+      async function retryJob(j) {
+        busy = true
+        setError('')
+        try {
+          const input = { mode: j.mode, prompt: j.prompt }
+          if (j.agent) input.agent = j.agent
+          if (j.mode === 'bot') {
+            if (j.botId) input.botId = j.botId
+            if (j.projectId) input.projectId = j.projectId
+          } else {
+            if (j.mode === 'worktree') input.projectId = j.projectId || ''
+            if (j.modelId) {
+              input.modelId = j.modelId
+              input.effort = j.effort || 'default'
+            }
+            if (j.existingWorktree && j.worktreeId) input.worktreeId = j.worktreeId
+          }
+          const out = await orca.plugin.request('dispatch.send', input)
+          jobs = [out.job, ...jobs]
+          renderJobs()
+        } catch (e) {
+          setError(e && e.message ? e.message : String(e))
+        } finally {
+          busy = false
+        }
+      }
+      function editJob(j) {
+        setRouteMode('manual')
+        if (j.mode === 'bot') sel = { ...sel, mode: 'bot', botId: j.botId || sel.botId }
+        else if (j.mode === 'floating') sel = { ...sel, mode: 'floating' }
+        else sel = { ...sel, mode: 'worktree', projectId: j.projectId || sel.projectId }
+        if (j.mode === 'worktree') {
+          worktreeMode = j.existingWorktree && j.worktreeId ? 'existing' : 'new'
+          existingWorktreeId = j.existingWorktree && j.worktreeId ? j.worktreeId : ''
+        }
+        if (j.agent) agentId = j.agent
+        modelId = j.modelId || ''
+        effort = j.effort || 'default'
+        $('prompt').value = j.prompt || ''
+        saveSel()
+        renderTarget()
+        renderAgents()
+        renderModels()
+        if (j.mode === 'worktree' && worktreeMode === 'existing') void loadWorktrees(true)
+        syncDispatchBtn()
+        syncMention()
+        $('prompt').focus()
+      }
       function renderJobs() {
         const list = $('jobsList')
         list.replaceChildren()
@@ -597,34 +910,79 @@
         const isUnfiltered = jobKindFilter === 'all' && !q
         const visible = items.slice(0, jobLimit)
         visible.forEach((j, idx) => {
-          const row = document.createElement('button')
+          const row = document.createElement('div')
           row.className = 'jobRow' + (idx === 0 && isUnfiltered ? ' latest' : '')
           const kind = jobKindOf(j)
           let ref = null
           if (kind === 'bot') ref = bots.find((b) => b.id === j.botId) || { name: j.botName || 'bot', avatarCode: null }
           else if (kind === 'project') ref = projects.find((p) => p.id === j.projectId) || { displayName: j.projectName || '', icon: null }
-          row.appendChild(miniIconFor(kind, ref))
+          const main = document.createElement('button')
+          main.type = 'button'
+          main.className = 'jobMain'
+          main.appendChild(miniIconFor(kind, ref))
           const grow = document.createElement('span')
           grow.style.flex = '1'
           grow.style.minWidth = '0'
           const title = document.createElement('div')
           title.className = 'jobTitle'
           title.textContent = j.name
+          const state = jobLiveLabel(j)
+          const badge = document.createElement('span')
+          badge.className = 'statusBadge ' + state.cls
+          badge.textContent = state.label
+          title.appendChild(badge)
           if (idx === 0 && isUnfiltered) {
-            const badge = document.createElement('span')
-            badge.className = 'latestBadge'
-            badge.textContent = 'Latest'
-            title.appendChild(badge)
+            const latest = document.createElement('span')
+            latest.className = 'latestBadge'
+            latest.textContent = 'Latest'
+            title.appendChild(latest)
           }
           const meta = document.createElement('div')
           meta.className = 'jobMeta'
           meta.textContent = jobMeta(j)
           grow.append(title, meta)
-          row.appendChild(grow)
-          if (j.worktreeId && j.mode === 'worktree') {
-            row.addEventListener('click', async () => {
-              try { await orca.plugin.request('workspace.open', { worktreeId: j.worktreeId }) } catch (e) { setError(e && e.message ? e.message : String(e)) }
+          main.appendChild(grow)
+          if (jobCanOpen(j)) main.addEventListener('click', () => { void openJob(j) })
+          else main.addEventListener('click', () => editJob(j))
+          row.appendChild(main)
+          const actions = document.createElement('div')
+          actions.className = 'jobActions'
+          if (j.status === 'failed') {
+            actions.appendChild(actionBtn('Retry', 'Re-dispatch with the same mode, target, agent, model and prompt', () => { void retryJob(j) }))
+          } else {
+            actions.appendChild(actionBtn('Clone', 'Dispatch a fresh copy of this job', () => { void retryJob(j) }))
+          }
+          actions.appendChild(actionBtn('Edit', 'Load this job back into the composer', () => editJob(j)))
+          if (j.status !== 'failed') {
+            actions.appendChild(actionBtn('Follow-up', 'Send another message to this job', () => {
+              followupFor = followupFor === j.id ? null : j.id
+              renderJobs()
+            }))
+          }
+          actions.appendChild(actionBtn('Delete', 'Remove this job from the list', () => { void deleteJob(j) }, true))
+          row.appendChild(actions)
+          if (followupFor === j.id) {
+            const box = document.createElement('div')
+            box.className = 'followupBox'
+            const inp = document.createElement('input')
+            inp.type = 'text'
+            inp.placeholder = 'Follow-up message…'
+            inp.value = followupDraft[j.id] || ''
+            inp.addEventListener('input', () => { followupDraft[j.id] = inp.value })
+            inp.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter' && !e.isComposing) {
+                e.preventDefault()
+                void sendFollowup(j, inp.value)
+              }
             })
+            const send = document.createElement('button')
+            send.type = 'button'
+            send.className = 'btnSec xsBtn'
+            send.textContent = 'Send'
+            send.addEventListener('click', () => { void sendFollowup(j, inp.value) })
+            box.append(inp, send)
+            row.appendChild(box)
+            setTimeout(() => inp.focus(), 0)
           }
           list.appendChild(row)
         })
@@ -645,7 +1003,8 @@
         } catch {}
       }
       function syncDispatchBtn() {
-        $('dispatchBtn').disabled = busy || !selectedTarget() || !$('prompt').value.trim()
+        const canRoute = !!selectedTarget() || !!mention || !!resolveMention($('prompt').value)
+        $('dispatchBtn').disabled = busy || !canRoute || !$('prompt').value.trim()
       }
       function renderAttChips() {
         const wrap = $('attChips')
@@ -689,6 +1048,121 @@
         const done = await orca.plugin.request('attachment.finish', { id })
         return { name: done.name, path: done.path }
       }
+      function normalizeTargetName(v) {
+        return String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '')
+      }
+      function mentionCandidates() {
+        const list = []
+        projects.forEach((p) => list.push({ value: 'project:' + p.id, label: p.displayName, kind: 'project', names: [p.displayName] }))
+        bots.filter((b) => !b.paused).forEach((b) => list.push({ value: 'bot:' + b.id, label: b.name, kind: 'bot', names: [b.name] }))
+        list.push({ value: 'floating', label: 'Floating window', kind: 'floating', names: ['floating', 'floating window'] })
+        list.push({ value: 'current', label: 'Current workspace', kind: 'current', names: ['current', 'current workspace'] })
+        return list
+      }
+      function parseMention(text) {
+        const t = String(text || '')
+        const m = /^@([^\s]+)/.exec(t)
+        if (!m) return null
+        return { token: m[1], rest: t.slice(m[0].length).replace(/^\s+/, '') }
+      }
+      function resolveMention(text) {
+        const p = parseMention(text)
+        if (!p) return null
+        const q = normalizeTargetName(p.token)
+        if (!q) return null
+        const hit = mentionCandidates().find((c) => c.names.some((n) => normalizeTargetName(n) === q))
+        return hit ? { ...hit, token: p.token, prompt: p.rest } : null
+      }
+      function renderMentionChip() {
+        const chip = $('mentionChip')
+        if (!mention) {
+          chip.hidden = true
+          return
+        }
+        chip.hidden = false
+        const text = $('mentionChipText')
+        text.replaceChildren()
+        const at = document.createElement('span')
+        at.className = 'at'
+        at.textContent = '@' + mention.label
+        text.appendChild(at)
+        const prompt = mention.prompt || ''
+        text.appendChild(document.createTextNode(prompt ? ' · “' + prompt.slice(0, 60) + (prompt.length > 60 ? '…' : '') + '”' : ' · prompt is empty'))
+      }
+      function renderMentionPop() {
+        const pop = $('mentionPop')
+        if (!mentionOpen || !mentionMatches.length) {
+          pop.hidden = true
+          return
+        }
+        const list = $('mentionList')
+        list.replaceChildren()
+        mentionMatches.forEach((c, i) => {
+          const row = document.createElement('button')
+          row.type = 'button'
+          row.className = 'pickRow' + (i === mentionIndex ? ' sel' : '')
+          const label = document.createElement('span')
+          label.className = 'pickLabel'
+          label.textContent = '@' + c.names[0]
+          const kind = document.createElement('span')
+          kind.className = 'muted xs'
+          kind.textContent = c.kind
+          row.append(label, kind)
+          row.addEventListener('mousedown', (e) => {
+            e.preventDefault()
+            acceptMention(c)
+          })
+          list.appendChild(row)
+        })
+        pop.hidden = false
+      }
+      function syncMention() {
+        const raw = $('prompt').value
+        const p = parseMention(raw)
+        if (!p) {
+          mention = null
+          mentionOpen = false
+          mentionMatches = []
+          renderMentionChip()
+          renderMentionPop()
+          return
+        }
+        const resolved = resolveMention(raw)
+        if (resolved) {
+          mention = resolved
+          mentionOpen = false
+          mentionMatches = []
+        } else {
+          mention = null
+          const q = normalizeTargetName(p.token)
+          mentionMatches = mentionCandidates().filter((c) => !q || c.names.some((n) => normalizeTargetName(n).includes(q)))
+          mentionIndex = 0
+          mentionOpen = mentionMatches.length > 0
+        }
+        renderMentionChip()
+        renderMentionPop()
+      }
+      function acceptMention(c) {
+        const p = parseMention($('prompt').value)
+        if (!p) return
+        $('prompt').value = '@' + c.names[0] + ' ' + p.rest
+        mentionOpen = false
+        syncMention()
+        syncDispatchBtn()
+        $('prompt').focus()
+      }
+      function stripMention() {
+        if (!mention) return
+        $('prompt').value = mention.prompt || ''
+        mention = null
+        mentionOpen = false
+        mentionMatches = []
+        renderMentionChip()
+        renderMentionPop()
+        syncDispatchBtn()
+        $('prompt').focus()
+      }
+
       let routeTarget = null
       let lastClassification = null
       let routeTimer = null
@@ -744,10 +1218,14 @@
       }
       async function classifyRoute() {
         const text = $('prompt').value.trim()
-        if (routeMode !== 'auto') { clearRoute(); return }
+        if (routeMode !== 'auto' || parseMention($('prompt').value)) { clearRoute(); return }
         if (text.length < 3) { clearRoute(); return }
+        const seq = ++classifySeq
         try {
           const data = await orca.plugin.request('route.classify', { text, hasAttachments: attachments.length > 0 })
+          // A newer classification started, or the prompt changed while this one was in flight.
+          if (seq !== classifySeq) return
+          if ($('prompt').value.trim() !== text) return
           if (!data) return
           lastClassification = { value: data.suggestedValue || data.targetValue || null, text }
           if (data.targetValue) {
@@ -858,19 +1336,51 @@
         const rawText = $('prompt').value.trim()
         if (!rawText || busy) return
         const auto = routeMode === 'auto'
-        if (auto && (!routeTarget || routeTarget.text !== rawText)) await classifyRoute()
+        const explicit = resolveMention($('prompt').value) || (mention && mention.token ? mention : null)
+        // An explicit @target is resolved locally: no classifier call at all.
+        if (!explicit && auto && (!routeTarget || routeTarget.text !== rawText)) await classifyRoute()
         let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
-        if (auto && routeTarget && routeTarget.text === rawText) {
+        let existingWid = ''
+        let routedByMention = false
+        if (explicit) {
+          routedByMention = true
+          effPrompt = explicit.prompt || rawText
+          if (explicit.value === 'floating') effMode = 'floating'
+          else if (explicit.value.startsWith('bot:')) {
+            effMode = 'bot'
+            effBotId = explicit.value.slice(4)
+          } else if (explicit.value.startsWith('project:')) {
+            effMode = 'worktree'
+            effProjectId = explicit.value.slice(8)
+          } else if (explicit.value === 'current') {
+            effMode = 'worktree'
+            existingWid = currentWorkspaceId || ''
+            if (!existingWid) {
+              setError('No focused workspace to route to — open a worktree first.')
+              return
+            }
+            const row = worktrees.find((w) => w.id === existingWid)
+            if (row && row.projectId) effProjectId = row.projectId
+          }
+        } else if (auto && routeTarget && routeTarget.text === rawText) {
           const v = routeTarget.value
           if (v === 'floating') effMode = 'floating'
           else if (v.startsWith('bot:')) { effMode = 'bot'; effBotId = v.slice(4) }
           else if (v.startsWith('project:')) { effMode = 'worktree'; effProjectId = v.slice(8) }
           effPrompt = routeTarget.cleanedPrompt || rawText
         }
-        if (!selectedTarget() && !routeTarget) return
-        if (auto && lastClassification && lastClassification.text === rawText && lastClassification.value) {
+        if (!selectedTarget() && !routeTarget && !explicit) return
+        if (!routedByMention && routeMode === 'manual' && effMode === 'worktree' && worktreeMode === 'existing') {
+          if (!existingWorktreeId) {
+            setError('Pick an existing worktree, or switch back to New worktree.')
+            return
+          }
+          if (effProjectId === sel.projectId) existingWid = existingWorktreeId
+        }
+        // Manual overrides teach the classifier, for every target kind.
+        if (lastClassification && lastClassification.text === rawText && lastClassification.value) {
           const usedValue = effMode === 'floating' ? 'floating' : effMode === 'bot' ? 'bot:' + effBotId : 'project:' + effProjectId
-          if (usedValue !== lastClassification.value && effProjectId) {
+          if (usedValue !== lastClassification.value) {
             void orca.plugin.request('route.correct', { text: rawText, targetValue: usedValue, classifiedValue: lastClassification.value }).catch(() => {})
           }
         }
@@ -885,7 +1395,8 @@
           if (effMode === 'bot') input = { mode: 'bot', botId: effBotId, prompt: effPrompt }
           else if (effMode === 'floating') input = { mode: 'floating', agent: effAgent, ...effModel, prompt: effPrompt }
           else input = { mode: 'worktree', projectId: effProjectId, agent: effAgent, ...effModel, prompt: effPrompt }
-          if (effMode === 'bot' && effProjectId) input.projectId = effProjectId
+          if (effMode === 'bot' && attachProjectContext && attachProjectId) input.projectId = attachProjectId
+          if (effMode === 'worktree' && existingWid) input.worktreeId = existingWid
           if (attachments.length) {
             const uploaded = []
             for (let i = 0; i < attachments.length; i++) {
@@ -899,6 +1410,10 @@
           $('prompt').value = ''
           attachments = []
           clearRoute()
+          mention = null
+          mentionOpen = false
+          renderMentionChip()
+          renderMentionPop()
           lastClassification = null
           renderAttChips()
           renderJobs()
@@ -933,6 +1448,7 @@
           renderBrowse()
           renderJobs()
           await loadModels(agentId)
+          void loadWorktrees(false)
         } catch (e) {
           setError(e && e.message ? e.message : String(e))
           renderTarget()
@@ -971,6 +1487,7 @@
         promptEl.addEventListener('input', () => { syncDispatchBtn(); scheduleClassify() })
         promptEl.addEventListener('keydown', (e) => {
           if (e.key !== 'Enter' || e.isComposing) return
+          if (mentionOpen) return
           if (e.shiftKey && !e.metaKey && !e.ctrlKey) return
           e.preventDefault()
           void dispatch()
@@ -1013,8 +1530,70 @@
         $('modeManualBtn').addEventListener('click', () => setRouteMode('manual'))
         $('modeAutoBtn').addEventListener('click', () => setRouteMode('auto'))
         $('dispatchBtn').addEventListener('click', () => { void dispatch() })
+        // Existing-worktree targeting (Manual mode only).
+        $('wtNewBtn').addEventListener('click', () => {
+          worktreeMode = 'new'
+          existingWorktreeId = ''
+          saveSel()
+          renderWorktreeRow()
+        })
+        $('wtExistingBtn').addEventListener('click', () => {
+          worktreeMode = 'existing'
+          saveSel()
+          renderWorktreeRow()
+          void loadWorktrees(false)
+        })
+        $('wtSelect').addEventListener('change', (e) => {
+          existingWorktreeId = e.target.value || ''
+          saveSel()
+          syncDispatchBtn()
+        })
+        $('wtCurrentBtn').addEventListener('click', () => {
+          if (!currentWorkspaceId) return
+          existingWorktreeId = currentWorkspaceId
+          const row = worktrees.find((w) => w.id === currentWorkspaceId)
+          if (row && row.projectId) sel = { ...sel, projectId: row.projectId }
+          saveSel()
+          renderTarget()
+          syncDispatchBtn()
+        })
+        // Bot project context is opt-in.
+        $('attachCtxChk').addEventListener('change', (e) => {
+          attachProjectContext = !!e.target.checked
+          renderBotContext(selectedTarget())
+        })
+        $('attachCtxSelect').addEventListener('change', (e) => {
+          attachProjectId = e.target.value || ''
+        })
+        $('clearFailedBtn').addEventListener('click', () => { void clearJobs('failed') })
+        $('clearAllBtn').addEventListener('click', () => { void clearJobs('all') })
+        // Inline @target autocomplete.
+        $('mentionChipClear').addEventListener('click', () => { stripMention() })
+        promptEl.addEventListener('input', () => { syncMention() })
+        promptEl.addEventListener('keydown', (e) => {
+          if (!mentionOpen || !mentionMatches.length) return
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault()
+            const d = e.key === 'ArrowDown' ? 1 : -1
+            mentionIndex = (mentionIndex + d + mentionMatches.length) % mentionMatches.length
+            renderMentionPop()
+          } else if (e.key === 'Tab' || (e.key === 'Enter' && mentionOpen)) {
+            e.preventDefault()
+            acceptMention(mentionMatches[mentionIndex])
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            mentionOpen = false
+            renderMentionPop()
+          }
+        })
         try {
           orca.plugin.on('target.cycle', ({ dir }) => cycleTarget(dir))
+        } catch {}
+        try {
+          orca.plugin.on('jobs.updated', (payload) => {
+            jobs = (payload && payload.jobs) || []
+            renderJobs()
+          })
         } catch {}
         setInterval(() => { if (!document.hidden) void refreshJobs() }, 4000)
       }
