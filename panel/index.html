@@ -645,7 +645,7 @@
         } catch {}
       }
       function syncDispatchBtn() {
-        $('dispatchBtn').disabled = busy || !selectedTarget() || !$('prompt').value.trim()
+        $('dispatchBtn').disabled = busy || (routeMode !== 'auto' && !selectedTarget()) || !$('prompt').value.trim()
       }
       function renderAttChips() {
         const wrap = $('attChips')
@@ -721,9 +721,7 @@
           else if (v.startsWith('bot:')) el.textContent = 'Bot · ' + (routeTarget.label || 'bot') + ' — replies land in its Home chat'
           else el.textContent = 'Project · ' + (routeTarget.label || 'project')
         } else {
-          const s = selectedTarget()
-          const fb = !s ? 'no target' : s.type === 'bot' ? 'Bot · ' + s.bot.name : s.type === 'floating' ? 'Floating window' : s.project.displayName
-          el.textContent = 'Auto route — start typing to classify (fallback: ' + fb + ')'
+          el.textContent = 'Auto route — start typing to classify (fallback: Floating window)'
         }
       }
       function showRouteChip(data, low) {
@@ -860,15 +858,16 @@
         const auto = routeMode === 'auto'
         if (auto && (!routeTarget || routeTarget.text !== rawText)) await classifyRoute()
         let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
-        if (auto && routeTarget && routeTarget.text === rawText) {
+        const routed = auto && routeTarget && routeTarget.text === rawText
+        if (routed) {
           const v = routeTarget.value
           if (v === 'floating') effMode = 'floating'
           else if (v.startsWith('bot:')) { effMode = 'bot'; effBotId = v.slice(4) }
           else if (v.startsWith('project:')) { effMode = 'worktree'; effProjectId = v.slice(8) }
           effPrompt = routeTarget.cleanedPrompt || rawText
-        }
-        if (!selectedTarget() && !routeTarget) return
-        if (auto && lastClassification && lastClassification.text === rawText && lastClassification.value) {
+        } else if (auto) effMode = 'floating'
+        if (!auto && !selectedTarget() && !routeTarget) return
+        if (routed && lastClassification && lastClassification.text === rawText && lastClassification.value) {
           const usedValue = effMode === 'floating' ? 'floating' : effMode === 'bot' ? 'bot:' + effBotId : 'project:' + effProjectId
           if (usedValue !== lastClassification.value && effProjectId) {
             void orca.plugin.request('route.correct', { text: rawText, targetValue: usedValue, classifiedValue: lastClassification.value }).catch(() => {})
