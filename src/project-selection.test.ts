@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { webcrypto } from 'node:crypto'
 import { test, type TestContext } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
 import { assert, mockHost, mountWorker } from 'orca/testing'
@@ -96,6 +97,7 @@ async function mountPanel(t: TestContext, catalog: typeof projects, selection?: 
   const dispatches: (JsonValue | undefined)[] = []
   const replies: Promise<unknown>[] = []
   const context = createContext({
+    crypto: webcrypto,
     document: {
       getElementById: element,
       createElement: () => new Element(),
@@ -175,15 +177,17 @@ for (const { label, selection, target, worktreeId } of cases) {
     await nextTurn()
 
     assert.equal(element('errorBox').textContent, '')
+    const { jobs } = await worker.request('jobs.get')
+    assert.equal(jobs.length, 1)
+    assert.ok(jobs[0].submissionId)
     assert.deepEqual(dispatches, [{
       mode: 'worktree',
+      submissionId: jobs[0].submissionId,
       projectId: target.id,
       agent: 'fixture-agent',
       prompt,
       ...(worktreeId ? { worktreeId } : {})
     }])
-    const { jobs } = await worker.request('jobs.get')
-    assert.equal(jobs.length, 1)
     assert.equal(jobs[0].status, 'dispatched')
     assert.equal(jobs[0].projectId, target.id)
     assert.equal(jobs[0].projectName, target.displayName)
@@ -207,6 +211,8 @@ test('an empty catalog never submits a worktree without a project', async (t) =>
   assert.equal(element('dispatchBtn').disabled, true)
   element('dispatchBtn').emit('click')
   composer.emit('keydown', 'Enter')
+  await nextTurn()
+  assert.equal(dispatches.length, 0)
 
   composer.value = '@current ' + prompt
   composer.emit('input')

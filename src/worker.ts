@@ -229,26 +229,39 @@ async function fetchBots(): Promise<BotT[]> {
 
 /* ---------------- jobs storage ---------------- */
 
-let jobsCache: DispatchJob[] | null = null
+let jobsCache: Promise<DispatchJob[]> | null = null
+let jobsWrite = Promise.resolve()
 
-async function listJobs(orca: OrcaWorkerApi): Promise<DispatchJob[]> {
-  if (!jobsCache) {
-    const v = await orca.storage.get('jobs')
-    jobsCache = Array.isArray(v) ? (v as DispatchJob[]) : []
-  }
+function listJobs(orca: OrcaWorkerApi): Promise<DispatchJob[]> {
+  jobsCache ??= orca.storage.get('jobs')
+    .then((v) => Array.isArray(v) ? (v as DispatchJob[]) : [])
+    .catch((error) => {
+      jobsCache = null
+      throw error
+    })
   return jobsCache
 }
 
-async function saveJobs(orca: OrcaWorkerApi): Promise<void> {
-  if (jobsCache) await orca.storage.set('jobs', jobsCache.slice(-100))
+function saveJobs(orca: OrcaWorkerApi, change?: (jobs: DispatchJob[]) => DispatchJob[]): Promise<DispatchJob[]> {
+  // Commit one history change at a time so concurrent submissions retain both receipts.
+  const write = jobsWrite.then(async () => {
+    const current = await listJobs(orca)
+    const next = change ? change(current) : current
+    await orca.storage.set('jobs', next.slice(-100))
+    jobsCache = Promise.resolve(next)
+    publishJobs(orca, next)
+    return next
+  })
+  jobsWrite = write.then(() => {}, () => {})
+  return write
 }
 
 async function updateJob(orca: OrcaWorkerApi, jobId: string, fields: Partial<DispatchJob>): Promise<void> {
-  const jobs = await listJobs(orca)
-  const j = jobs.find((x) => x.id === jobId)
-  if (j) Object.assign(j, fields)
-  await saveJobs(orca)
-  publishJobs(orca, jobs)
+  await saveJobs(orca, (jobs) => {
+    const j = jobs.find((x) => x.id === jobId)
+    if (j) Object.assign(j, fields)
+    return jobs
+  })
 }
 
 /* ---------------- live status: status bar, notifications, panels ---------------- */
@@ -327,7 +340,6 @@ async function setJobLive(orca: OrcaWorkerApi, job: DispatchJob, state: LiveStat
   job.liveState = state
   if (outcome !== undefined) job.liveOutcome = outcome
   await saveJobs(orca)
-  publishJobs(orca, await listJobs(orca))
   await updateStatusBar(orca)
   if (state === 'done' || state === 'blocked' || state === 'waiting') await notifyJobState(orca, job, state)
   return true
@@ -405,7 +417,6 @@ async function reconcileLiveStatus(orca: OrcaWorkerApi, force = false): Promise<
   }
   if (changed) {
     await saveJobs(orca)
-    publishJobs(orca, jobs)
     await updateStatusBar(orca)
   }
 }
@@ -923,6 +934,7 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
     botChatId: null,
     existingWorktree: !!existingWid
   } as DispatchJob
+  if (input.submissionId !== undefined) job.submissionId = input.submissionId
 
   let agentPrompt = prompt
   if (Array.isArray(rawAtts) && rawAtts.length) {
@@ -967,10 +979,8 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
     }
   }
 
-  const jobs = await listJobs(orca)
-  jobs.push(job)
-  await saveJobs(orca)
-  publishJobs(orca, jobs)
+  // Persist the acceptance receipt before any worktree creation, launch or send.
+  await saveJobs(orca, (jobs) => [...jobs, job])
 
   void (async () => {
     try {
@@ -1139,25 +1149,25 @@ async function followupJob(orca: OrcaWorkerApi, input: { id: string; text: strin
 }
 
 async function deleteJobs(orca: OrcaWorkerApi, input: { id?: string; mode?: 'failed' | 'all' }): Promise<{ jobs: DispatchJob[]; removed: number }> {
-  const jobs = await listJobs(orca)
-  let next: DispatchJob[]
-  if (input?.id) {
-    const id = String(input.id)
-    next = jobs.filter((j) => j.id !== id)
-    if (next.length === jobs.length) throw new Error('unknown job: ' + id)
-  } else if (input?.mode === 'failed') {
-    next = jobs.filter((j) => j.status !== 'failed')
-  } else if (input?.mode === 'all') {
-    next = []
-  } else {
-    throw new Error('jobs.delete needs an id or a mode (failed or all)')
-  }
-  const removed = jobs.length - next.length
-  jobsCache = next
-  await saveJobs(orca)
-  publishJobs(orca, next)
+  let removed = 0
+  const jobs = await saveJobs(orca, (current) => {
+    let next: DispatchJob[]
+    if (input?.id) {
+      const id = String(input.id)
+      next = current.filter((j) => j.id !== id)
+      if (next.length === current.length) throw new Error('unknown job: ' + id)
+    } else if (input?.mode === 'failed') {
+      next = current.filter((j) => j.status !== 'failed')
+    } else if (input?.mode === 'all') {
+      next = []
+    } else {
+      throw new Error('jobs.delete needs an id or a mode (failed or all)')
+    }
+    removed = current.length - next.length
+    return next
+  })
   await updateStatusBar(orca)
-  return { jobs: next, removed }
+  return { jobs, removed }
 }
 
 /* ---------------- classifier routing ---------------- */
@@ -1453,6 +1463,7 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
 export default function activate(orca: OrcaWorkerApi): void {
   // Fresh process state: re-read jobs from storage and reset live-status bookkeeping.
   jobsCache = null
+  jobsWrite = Promise.resolve()
   statusBarKey = ''
   notifiedStates.clear()
   lastReconcileAt = 0
@@ -1524,15 +1535,30 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { worktrees, currentWorkspaceId }
   })
 
-  orca.panels.handle('dispatch.send', async (input: DispatchInput) => dispatchSend(orca, input))
+  const pendingSubmissions = new Map<string, Promise<{ job: DispatchJob }>>()
+  orca.panels.handle('dispatch.send', async (input: DispatchInput) => {
+    const { submissionId } = input
+    if (submissionId === undefined) return dispatchSend(orca, input)
+    if (typeof submissionId !== 'string' || !submissionId.trim() || submissionId.length > 128) {
+      throw new Error('invalid submission ID')
+    }
+    const pending = pendingSubmissions.get(submissionId)
+    if (pending) return pending
+
+    // Claim the ID before preparation. Completed receipts live in job history.
+    const send = Promise.resolve().then(async () => {
+      const job = (await listJobs(orca)).find((j) => j.submissionId === submissionId)
+      return job ? { job: { ...job } } : dispatchSend(orca, input)
+    }).finally(() => pendingSubmissions.delete(submissionId))
+    pendingSubmissions.set(submissionId, send)
+    return send
+  })
 
   orca.panels.handle('job.open', async (input: { id?: string; worktreeId?: string }) => openJob(orca, input))
 
   orca.panels.handle('job.followup', async (input: { id: string; text: string }) => followupJob(orca, input))
 
   orca.panels.handle('jobs.delete', async (input: { id?: string; mode?: 'failed' | 'all' }) => deleteJobs(orca, input))
-
-  orca.panels.handle('dispatch.send', async (input: DispatchInput) => dispatchSend(orca, input))
 
   orca.panels.handle('attachment.begin', async ({ name, type }: { name: string; type: string }) => attachmentBegin(name, type))
   orca.panels.handle('attachment.chunk', async ({ id, index, data }: { id: string; index: number; data: string }) => attachmentChunk(id, index, data))
