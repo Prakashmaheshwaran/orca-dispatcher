@@ -3,7 +3,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import type { TestContext } from 'node:test'
 import { assert } from 'orca/testing'
 
-export function mockOrcaCli(t: TestContext, results: Record<string, unknown>) {
+export function mockOrcaCli(t: TestContext, results: Record<string, unknown>, beforeReply?: (command: string) => Promise<void> | undefined) {
   const previousCli = process.env.ORCA_CLI_COMMAND
   process.env.ORCA_CLI_COMMAND = './dispatcher-fixture-only'
   const calls: string[][] = []
@@ -13,9 +13,14 @@ export function mockOrcaCli(t: TestContext, results: Record<string, unknown>) {
     calls.push(args)
     const command = args.slice(0, 2).join(' ')
     assert.ok(Object.hasOwn(results, command), 'Unexpected CLI call: ' + args.join(' '))
-    const fixture = results[command]
-    const result = typeof fixture === 'function' ? fixture(args) : fixture
-    callback(null, JSON.stringify({ result }), '')
+    const reply = () => {
+      const fixture = results[command]
+      const result = typeof fixture === 'function' ? fixture(args) : fixture
+      callback(null, JSON.stringify({ result }), '')
+    }
+    const wait = beforeReply?.(command)
+    if (wait) void wait.then(reply)
+    else reply()
     return new childProcess.ChildProcess()
   })
   syncBuiltinESMExports()

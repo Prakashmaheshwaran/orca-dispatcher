@@ -374,38 +374,51 @@ async function fetchBots(): Promise<BotT[]> {
 
 /* ---------------- jobs storage ---------------- */
 
-let jobsCache: Promise<DispatchJob[]> | null = null
-let jobsWrite = Promise.resolve()
-
-function listJobs(orca: OrcaWorkerApi): Promise<DispatchJob[]> {
-  jobsCache ??= orca.storage.get('jobs')
-    .then((v) => Array.isArray(v) ? (v as DispatchJob[]) : [])
-    .catch((error) => {
-      jobsCache = null
-      throw error
-    })
-  return jobsCache
+type StoredJob = Readonly<DispatchJob>
+type JobSnapshot = readonly StoredJob[]
+type JobHistory = {
+  orca: OrcaWorkerApi
+  jobsCache: Promise<JobSnapshot> | null
+  jobsWrite: Promise<void>
+  statusBarKey: string
+  notifiedStates: Set<string>
+  lastReconcileAt: number
 }
 
-function saveJobs(orca: OrcaWorkerApi, change?: (jobs: DispatchJob[]) => DispatchJob[]): Promise<DispatchJob[]> {
-  // Commit one history change at a time so concurrent submissions retain both receipts.
-  const write = jobsWrite.then(async () => {
-    const current = await listJobs(orca)
-    const next = change ? change(current) : current
-    await orca.storage.set('jobs', next.slice(-100))
-    jobsCache = Promise.resolve(next)
-    publishJobs(orca, next)
-    return next
+function listJobs(history: JobHistory): Promise<JobSnapshot> {
+  history.jobsCache ??= Promise.resolve()
+    .then(() => history.orca.storage.get('jobs'))
+    .then((v) => Array.isArray(v) ? (v as StoredJob[]) : [])
+    .catch((error) => {
+      history.jobsCache = null
+      throw error
+    })
+  return history.jobsCache
+}
+
+function saveJobs(history: JobHistory, change: (jobs: JobSnapshot) => JobSnapshot): Promise<void> {
+  // Compute from the last committed snapshot. Readers keep seeing it until storage succeeds.
+  const write = history.jobsWrite.then(async () => {
+    const current = await listJobs(history)
+    const changed = change(current)
+    if (changed === current) return
+    // Keep the existing durable history window and expose exactly what was retained.
+    const next = changed.slice(-100)
+    await history.orca.storage.set('jobs', next)
+    history.jobsCache = Promise.resolve(next)
+    publishJobs(history.orca, next)
   })
-  jobsWrite = write.then(() => {}, () => {})
+  history.jobsWrite = write.then(() => {}, () => {})
   return write
 }
 
-async function updateJob(orca: OrcaWorkerApi, jobId: string, fields: Partial<DispatchJob>): Promise<void> {
-  await saveJobs(orca, (jobs) => {
-    const j = jobs.find((x) => x.id === jobId)
-    if (j) Object.assign(j, fields)
-    return jobs
+async function updateJob(history: JobHistory, jobId: string, fields: Partial<DispatchJob>): Promise<void> {
+  await saveJobs(history, (jobs) => {
+    const index = jobs.findIndex((job) => job.id === jobId)
+    if (index === -1) return jobs
+    const next = jobs.slice()
+    next[index] = { ...jobs[index], ...fields }
+    return next
   })
 }
 
@@ -413,18 +426,15 @@ async function updateJob(orca: OrcaWorkerApi, jobId: string, fields: Partial<Dis
 
 const LIVE_STATES: LiveStateT[] = ['working', 'blocked', 'waiting', 'done']
 const STATUS_BAR_ID = 'dispatcher-status'
-let statusBarKey = ''
-const notifiedStates = new Set<string>()
-let lastReconcileAt = 0
 
 /** Tells every open panel the current job list (fire and forget). */
-function publishJobs(orca: OrcaWorkerApi, jobs: DispatchJob[]): void {
+function publishJobs(orca: OrcaWorkerApi, jobs: StoredJob[]): void {
   try {
     orca.panels.post('jobs.updated', { jobs })
   } catch {}
 }
 
-function liveCounts(jobs: DispatchJob[]): Record<LiveStateT, number> {
+function liveCounts(jobs: JobSnapshot): Record<LiveStateT, number> {
   const counts: Record<LiveStateT, number> = { working: 0, blocked: 0, waiting: 0, done: 0 }
   for (const j of jobs) {
     if (j.status === 'unknown') continue
@@ -434,9 +444,10 @@ function liveCounts(jobs: DispatchJob[]): Record<LiveStateT, number> {
 }
 
 /** Status bar: active counts while jobs run, "Dispatcher" when idle. */
-async function updateStatusBar(orca: OrcaWorkerApi): Promise<void> {
+async function updateStatusBar(history: JobHistory): Promise<void> {
+  const { orca } = history
   if (!orca.host.has('statusBar.update')) return
-  const counts = liveCounts(await listJobs(orca))
+  const counts = liveCounts(await listJobs(history))
   const active = counts.working + counts.blocked + counts.waiting
   const parts: string[] = []
   if (counts.working) parts.push(counts.working + ' working')
@@ -446,12 +457,12 @@ async function updateStatusBar(orca: OrcaWorkerApi): Promise<void> {
   const tone: 'neutral' | 'accent' | 'warning' = active === 0 ? 'neutral' : counts.blocked || counts.waiting ? 'warning' : 'accent'
   const tooltip = active > 0 ? 'Dispatcher — ' + parts.join(', ') + ' dispatched task(s)' : 'Dispatcher — live dispatched task status'
   const key = [text, tone, tooltip].join('|')
-  if (key === statusBarKey) return
-  statusBarKey = key
+  if (key === history.statusBarKey) return
+  history.statusBarKey = key
   try {
     await orca.host.call('statusBar.update', { id: STATUS_BAR_ID, text, tone, icon: 'rocket', tooltip })
   } catch {
-    statusBarKey = ''
+    if (key === history.statusBarKey) history.statusBarKey = ''
   }
 }
 
@@ -464,11 +475,13 @@ async function notificationsEnabled(orca: OrcaWorkerApi): Promise<boolean> {
 }
 
 /** Desktop notification on a transition into done/blocked/waiting, once per (job, state). */
-async function notifyJobState(orca: OrcaWorkerApi, job: DispatchJob, state: LiveStateT): Promise<void> {
+async function notifyJobState(history: JobHistory, job: StoredJob, state: LiveStateT): Promise<void> {
+  const { orca, notifiedStates } = history
   const key = job.id + ':' + state
   if (notifiedStates.has(key)) return
   if (!orca.host.has('notifications.show')) return
   if (!(await notificationsEnabled(orca))) return
+  if (!(await listJobs(history)).includes(job) || notifiedStates.has(key)) return
   notifiedStates.add(key)
   const what = state === 'done' ? 'finished' : state === 'blocked' ? 'needs input' : 'is waiting for you'
   const title = 'Dispatcher — ' + (job.name || 'task') + ' ' + what
@@ -479,23 +492,39 @@ async function notifyJobState(orca: OrcaWorkerApi, job: DispatchJob, state: Live
   } catch {}
 }
 
-async function setJobLive(orca: OrcaWorkerApi, job: DispatchJob, state: LiveStateT, outcome?: string | null): Promise<boolean> {
-  const sameState = job.liveState === state
-  const sameOutcome = outcome === undefined || job.liveOutcome === outcome
-  if (sameState && sameOutcome) return false
-  job.liveState = state
-  if (outcome !== undefined) job.liveOutcome = outcome
-  await saveJobs(orca)
-  await updateStatusBar(orca)
-  if (state === 'done' || state === 'blocked' || state === 'waiting') await notifyJobState(orca, job, state)
-  return true
+async function reportLiveChanges(history: JobHistory, changed: JobSnapshot): Promise<void> {
+  if (!changed.length) return
+  await updateStatusBar(history)
+  for (const job of changed) {
+    const state = job.liveState
+    if (state === 'done' || state === 'blocked' || state === 'waiting') await notifyJobState(history, job, state)
+  }
+}
+
+async function setJobLive(history: JobHistory, ev: AnyRec, state: LiveStateT, outcome: string | null): Promise<void> {
+  // Keep the event's original job if a concurrent delete changes the workspace fallback match.
+  const target = jobForStatusEvent(await listJobs(history), ev)
+  if (!target) return
+  const changed: StoredJob[] = []
+  await saveJobs(history, (jobs) => {
+    const job = jobs.find((row) => row.id === target.id)
+    if (!job || !tracksLiveStatus(job) || (job.liveState === state && job.liveOutcome === outcome)) return jobs
+    const next = { ...job, liveState: state, liveOutcome: outcome }
+    changed.push(next)
+    return jobs.map((row) => row === job ? next : row)
+  })
+  await reportLiveChanges(history, changed)
+}
+
+function tracksLiveStatus(job: StoredJob): boolean {
+  return job.status !== 'failed' && job.status !== 'unknown'
 }
 
 /** The tracked job an agent status event belongs to: terminal/session first, then workspace. */
-function jobForStatusEvent(jobs: DispatchJob[], ev: AnyRec): DispatchJob | null {
-  let byWorkspace: DispatchJob | null = null
+function jobForStatusEvent(jobs: JobSnapshot, ev: AnyRec): StoredJob | null {
+  let byWorkspace: StoredJob | null = null
   for (const job of jobs) {
-    if (job.status === 'failed' || job.status === 'unknown') continue
+    if (!tracksLiveStatus(job)) continue
     const wid = job.worktreeId || ''
     const handle = job.handle || ''
     if (handle && ev.terminalId && ev.terminalId === handle) return job
@@ -522,49 +551,48 @@ function handleMatches(handle: string, row: AnyRec): boolean {
 }
 
 /** Mirrors Orca's workspace/agent status onto tracked jobs; throttled, and never fatal. */
-async function reconcileLiveStatus(orca: OrcaWorkerApi, force = false): Promise<void> {
+async function reconcileLiveStatus(history: JobHistory, force = false): Promise<void> {
+  const { orca } = history
   const now = Date.now()
-  if (!force && now - lastReconcileAt < 5000) return
-  lastReconcileAt = now
-  const jobs = await listJobs(orca)
-  const tracked = jobs.filter((j) => j.status !== 'failed' && j.status !== 'unknown')
-  if (!tracked.length) return
-  let changed = false
+  if (!force && now - history.lastReconcileAt < 5000) return
+  history.lastReconcileAt = now
+  const jobs = await listJobs(history)
+  const tracked = new Set(jobs.filter(tracksLiveStatus))
+  if (!tracked.size) return
+  let workspaces: AnyRec[] = []
   if (orca.host.has('workspace.list')) {
     try {
       const res: AnyRec = await orca.host.call('workspace.list', { includeStatus: true })
-      const rows: AnyRec[] = Array.isArray(res?.workspaces) ? res.workspaces : []
-      for (const job of tracked) {
-        if (!job.worktreeId) continue
-        const row = rows.find((r) => r?.id === job.worktreeId)
-        const state = mapLiveState(row?.status?.state)
-        if (!state || state === job.liveState) continue
-        job.liveState = state
-        changed = true
-        if (state === 'done' || state === 'blocked' || state === 'waiting') await notifyJobState(orca, job, state)
-      }
+      workspaces = Array.isArray(res?.workspaces) ? res.workspaces : []
     } catch {}
   }
+  let agents: AnyRec[] = []
   if (orca.host.has('agents.list')) {
     try {
       const res: AnyRec = await orca.host.call('agents.list')
-      const rows: AnyRec[] = Array.isArray(res?.agents) ? res.agents : []
-      for (const job of tracked) {
-        const handle = job.handle || ''
-        if (!handle) continue
-        const row = rows.find((r) => handleMatches(handle, r))
-        const state = mapLiveState(row?.state)
-        if (!state || state === job.liveState) continue
-        job.liveState = state
-        changed = true
-        if (state === 'done' || state === 'blocked' || state === 'waiting') await notifyJobState(orca, job, state)
-      }
+      agents = Array.isArray(res?.agents) ? res.agents : []
     } catch {}
   }
-  if (changed) {
-    await saveJobs(orca)
-    await updateStatusBar(orca)
-  }
+  if (!workspaces.length && !agents.length) return
+
+  const changed: StoredJob[] = []
+  await saveJobs(history, (current) => {
+    if (history.lastReconcileAt !== now) return current
+    const next = current.map((job) => {
+      // A host read can outlast a deletion, launch receipt, or newer live event.
+      if (!tracked.has(job)) return job
+      const handle = job.handle || ''
+      const agent = handle ? agents.find((row) => handleMatches(handle, row)) : undefined
+      const workspace = job.worktreeId ? workspaces.find((row) => row?.id === job.worktreeId) : undefined
+      const state = mapLiveState(agent?.state) ?? mapLiveState(workspace?.status?.state)
+      if (!state || state === job.liveState) return job
+      const updated = { ...job, liveState: state }
+      changed.push(updated)
+      return updated
+    })
+    return changed.length ? next : current
+  })
+  await reportLiveChanges(history, changed)
 }
 
 /* ---------------- dispatcher terminal (bot mail identity) ---------------- */
@@ -704,11 +732,11 @@ function modelAttempts(job: DispatchJob): { mdl?: string; eff?: string; note: st
   return attempts
 }
 
-async function doWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
+async function doWorktree(history: JobHistory, job: StoredJob, agentPrompt: string): Promise<void> {
   // Preserve Orca's worktree terminals. Launch receipts and visual layouts don't
   // establish that a shell belongs to Dispatcher and is still unused.
   if (job.existingWorktree && job.worktreeId) {
-    return launchInWorkspace(orca, job, agentPrompt, job.worktreeId)
+    return launchInWorkspace(history, job, agentPrompt, job.worktreeId)
   }
   // Orca refuses --model for OpenCode on a NEW worktree: create bare first,
   // then launch the agent into it with the model.
@@ -719,16 +747,16 @@ async function doWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: st
   // Orca's create RPC can take 10 minutes. Give the CLI time to return its replay ID.
   const created = await runMutation(bare ? 'create' : 'launch', args, { timeoutMs: 12 * 60_000 })
   if (created.status !== 'confirmed') {
-    return updateJob(orca, job.id, {
+    return updateJob(history, job.id, {
       status: created.status,
       worktreeId: worktreeIdFrom(created.partial) || null,
       error: created.error
     })
   }
   const wid = worktreeIdFrom(created.result)
-  if (bare && wid) return launchInWorkspace(orca, job, agentPrompt, wid)
+  if (bare && wid) return launchInWorkspace(history, job, agentPrompt, wid)
   const recipient = launchRecipientFrom(created.result)
-  await updateJob(orca, job.id, {
+  await updateJob(history, job.id, {
     status: 'dispatched',
     worktreeId: wid || null,
     ...recipient,
@@ -740,7 +768,7 @@ function promptArgs(prompt: string): string[] {
   return prompt.startsWith('--') ? ['--prompt=' + prompt] : ['--prompt', prompt]
 }
 
-async function launchInWorkspace(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string, wid: string): Promise<void> {
+async function launchInWorkspace(history: JobHistory, job: StoredJob, agentPrompt: string, wid: string): Promise<void> {
   const floating = job.mode === 'floating'
   const attempts = modelAttempts(job)
   for (const [index, att] of attempts.entries()) {
@@ -755,7 +783,7 @@ async function launchInWorkspace(orca: OrcaWorkerApi, job: DispatchJob, agentPro
     const launch = await runMutation('launch', args, { timeoutMs: floating ? 180000 : 300000, cleanEnv: floating })
     if (launch.status !== 'confirmed') {
       if (launch.status === 'failed' && index + 1 < attempts.length) continue
-      return updateJob(orca, job.id, {
+      return updateJob(history, job.id, {
         status: launch.status,
         worktreeId: wid,
         error: launch.error
@@ -765,7 +793,7 @@ async function launchInWorkspace(orca: OrcaWorkerApi, job: DispatchJob, agentPro
     let note = att.note
     if (job.existingWorktree) note = 'existing worktree · ' + note
     else if (floating && note === 'agent default') note = 'floating window chat'
-    await updateJob(orca, job.id, {
+    await updateJob(history, job.id, {
       status: 'dispatched',
       worktreeId: floating ? worktreeIdFrom(launch.result) || wid : wid,
       ...recipient,
@@ -783,7 +811,8 @@ export function botDispatchBody(prompt: string, projectName: string | null, proj
   return 'Project context: ' + label + ' (' + projectId + ')\n\n' + prompt
 }
 
-async function doBot(orca: OrcaWorkerApi, job: DispatchJob, bodyText: string): Promise<void> {
+async function doBot(history: JobHistory, job: StoredJob, bodyText: string): Promise<void> {
+  const { orca } = history
   const homeSid = job.botId ? await botHomeSession(orca, job.botId, job.botName || '') : null
   if (homeSid) {
     const address = 'orca_session_id:' + homeSid
@@ -792,7 +821,7 @@ async function doBot(orca: OrcaWorkerApi, job: DispatchJob, bodyText: string): P
       { timeoutMs: 120000 }
     )
     if (sent.status === 'confirmed') {
-      return updateJob(orca, job.id, {
+      return updateJob(history, job.id, {
         status: 'dispatched',
         handle: chatRequestId(sent.result) || null,
         surface: 'home-chat',
@@ -802,7 +831,7 @@ async function doBot(orca: OrcaWorkerApi, job: DispatchJob, bodyText: string): P
       })
     }
     if (sent.status === 'unknown') {
-      return updateJob(orca, job.id, { status: sent.status, botChatId: address, error: sent.error })
+      return updateJob(history, job.id, { status: sent.status, botChatId: address, error: sent.error })
     }
   }
   const base = [
@@ -824,9 +853,9 @@ async function doBot(orca: OrcaWorkerApi, job: DispatchJob, bodyText: string): P
     const sent = await runMutation('handoff', args, { timeoutMs: 180000, cleanEnv: !!att.from })
     if (sent.status !== 'confirmed') {
       if (att.from && sent.status === 'failed') continue
-      return updateJob(orca, job.id, { status: sent.status, error: sent.error })
+      return updateJob(history, job.id, { status: sent.status, error: sent.error })
     }
-    await updateJob(orca, job.id, {
+    await updateJob(history, job.id, {
       status: 'dispatched',
       handle: recordedSessionAddress(sent.result.message?.to_handle),
       surface: 'bot-chat',
@@ -865,8 +894,8 @@ async function attachmentFileError(dir: string, name: string): Promise<string | 
   return null
 }
 
-async function jobAttachments(orca: OrcaWorkerApi, id: string) {
-  const job = (await listJobs(orca)).find((j) => j.id === id)
+async function jobAttachments(history: JobHistory, id: string) {
+  const job = (await listJobs(history)).find((j) => j.id === id)
   if (!job) throw new Error('this job is no longer in history')
   const dir = attachmentsDir()
   const names = Array.isArray(job.attachments) ? job.attachments : []
@@ -917,7 +946,7 @@ async function attachmentFinish(id: string): Promise<{ id: string; name: string;
   return { id: String(id), name, path: full, size: s.size }
 }
 
-async function saveAttachments(orca: OrcaWorkerApi, jobId: string, atts: NonNullable<DispatchInput['attachments']>): Promise<{ names: string[]; suffix: string }> {
+async function saveAttachments(history: JobHistory, jobId: string, atts: NonNullable<DispatchInput['attachments']>): Promise<{ names: string[]; suffix: string }> {
   const dir = attachmentsDir()
   const names: string[] = []
   let suffix = ''
@@ -926,7 +955,7 @@ async function saveAttachments(orca: OrcaWorkerApi, jobId: string, atts: NonNull
     const label = 'attachment ' + (i + 1)
     let full: string
     if (att?.sourceJobId !== undefined) {
-      const source = (await listJobs(orca)).find((job) => job.id === att.sourceJobId)
+      const source = (await listJobs(history)).find((job) => job.id === att.sourceJobId)
       const name = att.name
       const recorded = Array.isArray(source?.attachments) && source.attachments.includes(name)
       if (!recorded || await attachmentFileError(dir, name)) {
@@ -956,7 +985,8 @@ async function saveAttachments(orca: OrcaWorkerApi, jobId: string, atts: NonNull
   return { names, suffix }
 }
 
-async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<{ job: DispatchJob }> {
+async function dispatchSend(history: JobHistory, input: DispatchInput): Promise<{ job: DispatchJob }> {
+  const { orca } = history
   const prompt = String(input.prompt || '')
   const mode = String(input.mode || 'worktree').trim().toLowerCase()
   if (!['worktree', 'bot', 'floating'].includes(mode)) throw new Error('unknown mode: ' + mode)
@@ -1019,7 +1049,7 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
 
   let agentPrompt = prompt
   if (Array.isArray(rawAtts) && rawAtts.length) {
-    const saved = await saveAttachments(orca, job.id, rawAtts)
+    const saved = await saveAttachments(history, job.id, rawAtts)
     job.attachments = saved.names
     agentPrompt = prompt + saved.suffix
   }
@@ -1063,17 +1093,17 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
   }
 
   // Persist the acceptance receipt before any worktree creation, launch or send.
-  await saveJobs(orca, (jobs) => [...jobs, job])
+  await saveJobs(history, (jobs) => [...jobs, job])
 
   void (async () => {
     try {
-      if (mode === 'worktree') await doWorktree(orca, job, agentPrompt)
-      else if (mode === 'floating') await launchInWorkspace(orca, job, agentPrompt, 'global-floating-terminal')
-      else await doBot(orca, job, botBody)
+      if (mode === 'worktree') await doWorktree(history, job, agentPrompt)
+      else if (mode === 'floating') await launchInWorkspace(history, job, agentPrompt, 'global-floating-terminal')
+      else await doBot(history, job, botBody)
     } catch (e) {
-      await updateJob(orca, job.id, { status: 'unknown', error: 'Delivery unknown: ' + String((e as any)?.message || e).slice(0, 350) })
+      await updateJob(history, job.id, { status: 'unknown', error: 'Delivery unknown: ' + String((e as any)?.message || e).slice(0, 350) })
     }
-  })()
+  })().catch((e) => orca.log('Saving dispatch result: ' + String(e?.message || e)))
   return { job: { ...job } }
 }
 
@@ -1132,8 +1162,9 @@ function recordedBotSession(job: DispatchJob): string | null {
 }
 
 /** Open any dispatched job: its worktree, floating chat, or bot chat. */
-async function openJob(orca: OrcaWorkerApi, input: { id?: string; worktreeId?: string }): Promise<{ ok: boolean }> {
-  const jobs = await listJobs(orca)
+async function openJob(history: JobHistory, input: { id?: string; worktreeId?: string }): Promise<{ ok: boolean }> {
+  const { orca } = history
+  const jobs = await listJobs(history)
   const job = input?.id ? jobs.find((j) => j.id === String(input.id)) : undefined
   if (input?.id && !job) throw new Error('unknown job: ' + input.id)
   const mode = job ? job.mode : input?.worktreeId ? 'worktree' : ''
@@ -1202,11 +1233,11 @@ function requireFollowupReceipt(sent: MutationReply): void {
 }
 
 /** Sends a follow-up into the dispatched job's chat session, terminal or bot chat. */
-async function followupJob(orca: OrcaWorkerApi, input: { id: string; text: string }): Promise<{ ok: boolean; via: string }> {
+async function followupJob(history: JobHistory, input: { id: string; text: string }): Promise<{ ok: boolean; via: string }> {
   const text = String(input?.text || '').trim()
   if (!text) throw new Error('follow-up message is empty')
   if (text.length > 4000) throw new Error('follow-up message is too long (max 4000 chars)')
-  const job = (await listJobs(orca)).find((j) => j.id === String(input?.id || ''))
+  const job = (await listJobs(history)).find((j) => j.id === String(input?.id || ''))
   if (!job) throw new Error('unknown job: ' + input?.id)
   if (job.mode === 'bot') {
     const address = recordedBotSession(job)
@@ -1233,10 +1264,10 @@ async function followupJob(orca: OrcaWorkerApi, input: { id: string; text: strin
   throw new Error('this job has no verified original chat or terminal recipient')
 }
 
-async function deleteJobs(orca: OrcaWorkerApi, input: { id?: string; mode?: 'failed' | 'all' }): Promise<{ jobs: DispatchJob[]; removed: number }> {
+async function deleteJobs(history: JobHistory, input: { id?: string; mode?: 'failed' | 'all' }): Promise<{ jobs: DispatchJob[]; removed: number }> {
   let removed = 0
-  const jobs = await saveJobs(orca, (current) => {
-    let next: DispatchJob[]
+  await saveJobs(history, (current) => {
+    let next: StoredJob[]
     if (input?.id) {
       const id = String(input.id)
       next = current.filter((j) => j.id !== id)
@@ -1251,8 +1282,9 @@ async function deleteJobs(orca: OrcaWorkerApi, input: { id?: string; mode?: 'fai
     removed = current.length - next.length
     return next
   })
-  await updateStatusBar(orca)
-  return { jobs, removed }
+  await updateStatusBar(history)
+  const jobs = await listJobs(history)
+  return { jobs: [...jobs], removed }
 }
 
 /* ---------------- classifier routing ---------------- */
@@ -1551,12 +1583,14 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  // Fresh process state: re-read jobs from storage and reset live-status bookkeeping.
-  jobsCache = null
-  jobsWrite = Promise.resolve()
-  statusBarKey = ''
-  notifiedStates.clear()
-  lastReconcileAt = 0
+  const history: JobHistory = {
+    orca,
+    jobsCache: null,
+    jobsWrite: Promise.resolve(),
+    statusBarKey: '',
+    notifiedStates: new Set(),
+    lastReconcileAt: 0
+  }
   routeCache.clear()
 
   // Each panel save computes its credential scope from one settings snapshot.
@@ -1583,12 +1617,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Live status for dispatched jobs, straight from Orca's agent events.
   orca.events.on('agent.status.changed', async (payload) => {
     try {
-      const job = jobForStatusEvent(await listJobs(orca), payload as AnyRec)
-      if (!job) return
       const state = mapLiveState(payload?.mainAgent?.state || payload?.state)
       if (!state) return
       const outcome = payload?.mainAgent?.outcome ?? null
-      await setJobLive(orca, job, state, outcome)
+      await setJobLive(history, payload as AnyRec, state, outcome)
     } catch (e: any) {
       orca.log('agent.status.changed: ' + String(e?.message || e))
     }
@@ -1605,9 +1637,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('jobs.get', async () => {
     try {
-      await reconcileLiveStatus(orca)
+      await reconcileLiveStatus(history)
     } catch {}
-    return { jobs: await listJobs(orca) }
+    const jobs = await listJobs(history)
+    return { jobs: [...jobs] }
   })
 
   orca.panels.handle('worktrees.get', async () => {
@@ -1628,7 +1661,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const pendingSubmissions = new Map<string, Promise<{ job: DispatchJob }>>()
   orca.panels.handle('dispatch.send', async (input: DispatchInput) => {
     const { submissionId } = input
-    if (submissionId === undefined) return dispatchSend(orca, input)
+    if (submissionId === undefined) return dispatchSend(history, input)
     if (typeof submissionId !== 'string' || !submissionId.trim() || submissionId.length > 128) {
       throw new Error('invalid submission ID')
     }
@@ -1637,20 +1670,20 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     // Claim the ID before preparation. Completed receipts live in job history.
     const send = Promise.resolve().then(async () => {
-      const job = (await listJobs(orca)).find((j) => j.submissionId === submissionId)
-      return job ? { job: { ...job } } : dispatchSend(orca, input)
+      const job = (await listJobs(history)).find((j) => j.submissionId === submissionId)
+      return job ? { job: { ...job } } : dispatchSend(history, input)
     }).finally(() => pendingSubmissions.delete(submissionId))
     pendingSubmissions.set(submissionId, send)
     return send
   })
 
-  orca.panels.handle('job.open', async (input: { id?: string; worktreeId?: string }) => openJob(orca, input))
+  orca.panels.handle('job.open', async (input: { id?: string; worktreeId?: string }) => openJob(history, input))
 
-  orca.panels.handle('job.attachments.get', ({ id }: { id: string }) => jobAttachments(orca, id))
+  orca.panels.handle('job.attachments.get', ({ id }: { id: string }) => jobAttachments(history, id))
 
-  orca.panels.handle('job.followup', async (input: { id: string; text: string }) => followupJob(orca, input))
+  orca.panels.handle('job.followup', async (input: { id: string; text: string }) => followupJob(history, input))
 
-  orca.panels.handle('jobs.delete', async (input: { id?: string; mode?: 'failed' | 'all' }) => deleteJobs(orca, input))
+  orca.panels.handle('jobs.delete', async (input: { id?: string; mode?: 'failed' | 'all' }) => deleteJobs(history, input))
 
   orca.panels.handle('attachment.begin', async ({ name, type }: { name: string; type: string }) => attachmentBegin(name, type))
   orca.panels.handle('attachment.chunk', async ({ id, index, data }: { id: string; index: number; data: string }) => attachmentChunk(id, index, data))
@@ -1685,9 +1718,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('router.config.set', (input) => updateConfig(() => saveRoutingConfig(orca, input)))
   orca.panels.handle('router.config.clearKey', (input) => updateConfig(() => clearRoutingKey(orca, input.section, input)))
 
-  orca.panels.handle('workspace.open', async ({ worktreeId }: { worktreeId: string }) => openJob(orca, { worktreeId }))
+  orca.panels.handle('workspace.open', async ({ worktreeId }: { worktreeId: string }) => openJob(history, { worktreeId }))
 
   // Live status on startup: status bar first, then mirror workspaces/agents Orca already knows.
-  void updateStatusBar(orca).catch(() => {})
-  void reconcileLiveStatus(orca, true).catch(() => {})
+  void updateStatusBar(history).catch(() => {})
+  void reconcileLiveStatus(history, true).catch(() => {})
 }
