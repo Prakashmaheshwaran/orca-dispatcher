@@ -48,10 +48,10 @@ your PATH).
 
 - **From the community catalog:** Settings → Plugins → search “Dispatcher”
   (publisher `Prakashmaheshwaran`), or
-- **From this repo directly:** Settings → Plugins → Add → From a Git URL:
+- **From this repo directly:** Settings → Plugins → Add → From a Git URL. Orca selects the latest version tag:
 
   ```
-  https://github.com/Prakashmaheshwaran/orca-dispatcher#v0.5.0
+  https://github.com/Prakashmaheshwaran/orca-dispatcher
   ```
 
 Orca will show the access it asks for before enabling: a trusted worker
