@@ -623,13 +623,19 @@ async function ensureDispatcher(orca: OrcaWorkerApi): Promise<string | null> {
 
 /* ---------------- bot Home sessions ---------------- */
 
+let botHomesWrite = Promise.resolve()
+
 async function loadBotHomes(orca: OrcaWorkerApi): Promise<Record<string, string>> {
-  try {
-    const v = await orca.storage.get('botHomes')
-    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, string>) : {}
-  } catch {
-    return {}
-  }
+  return jsonRecord(await orca.storage.get('botHomes')) ?? {}
+}
+
+function saveBotHome(orca: OrcaWorkerApi, botId: string, sessionId: string): Promise<void> {
+  // Serialize the read and write so concurrent lookups keep each other's mappings.
+  botHomesWrite = botHomesWrite.then(async () => {
+    const homes = await loadBotHomes(orca)
+    await orca.storage.set('botHomes', { ...homes, [botId]: sessionId })
+  }).catch(() => {})
+  return botHomesWrite
 }
 
 async function agentWorkspace(sessionId: string): Promise<string | null> {
@@ -647,7 +653,7 @@ const SEED_BOT_HOMES: Record<string, string> = {
 }
 
 async function botHomeSession(orca: OrcaWorkerApi, botId: string, botName: string): Promise<string | null> {
-  const homes = { ...SEED_BOT_HOMES, ...(await loadBotHomes(orca)) }
+  const homes = { ...SEED_BOT_HOMES, ...(await loadBotHomes(orca).catch(() => ({}))) }
   const sid = homes[botId]
   if (sid && (await agentWorkspace(sid)) === botName) return sid
   let bots: BotT[] = []
@@ -665,11 +671,7 @@ async function botHomeSession(orca: OrcaWorkerApi, botId: string, botName: strin
   )
   if (rows.length !== 1) return null
   const learned = rows[0].orcaSessionId
-  const all = await loadBotHomes(orca)
-  all[botId] = learned
-  try {
-    await orca.storage.set('botHomes', all)
-  } catch {}
+  await saveBotHome(orca, botId, learned)
   return learned
 }
 
@@ -679,26 +681,22 @@ async function learnHome(orca: OrcaWorkerApi, botId: string, botName: string, re
   const deadline = Date.now() + 300000
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 15000))
-    const { rc, parsed } = await runOrca(['orchestration', 'check', '--json'], {
+    // A regular check handles the whole batch, including other learners' replies.
+    const { rc, parsed } = await runOrca(['orchestration', 'check', '--peek', '--json'], {
       timeoutMs: 60000,
       cleanEnv: true,
       extraEnv: { ORCA_TERMINAL_HANDLE: dispatcher }
     })
-    if (rc !== 0 || !parsed) continue
-    for (const m of dig(parsed, 'result', 'messages') || []) {
-      const payload = m?.payload || {}
-      if (payload.requestId !== requestId) continue
-      const from = String(m?.from || '')
-      if (!from.startsWith('orca_session_id:')) continue
-      const sid = from.split(':').slice(1).join(':')
-      if ((await agentWorkspace(sid)) === botName) {
-        const homes = await loadBotHomes(orca)
-        homes[botId] = sid
-        try {
-          await orca.storage.set('botHomes', homes)
-        } catch {}
-        return
-      }
+    const messages = dig(parsed, 'result', 'messages')
+    if (rc !== 0 || !Array.isArray(messages)) continue
+    for (const message of messages) {
+      if (message?.payload?.requestId !== requestId) continue
+      const address = recordedSessionAddress(message.from)
+      if (!address) continue
+      const sid = address.slice(SESSION_ADDRESS_PREFIX.length)
+      if ((await agentWorkspace(sid)) !== botName) continue
+      await saveBotHome(orca, botId, sid)
+      return
     }
   }
 }
