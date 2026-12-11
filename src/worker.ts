@@ -967,10 +967,10 @@ async function saveAttachments(jobName: string, atts: { name?: string; dataUrl?:
 }
 
 async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<{ job: DispatchJob }> {
-  const prompt = String(input.prompt || '').trim()
+  const prompt = String(input.prompt || '')
   const mode = String(input.mode || 'worktree').trim().toLowerCase()
   if (!['worktree', 'bot', 'floating'].includes(mode)) throw new Error('unknown mode: ' + mode)
-  if (!prompt) throw new Error('prompt is empty')
+  if (!prompt.trim()) throw new Error('prompt is empty')
   if (prompt.length > 8000) throw new Error('prompt too long (max 8000 chars)')
   const rawAtts = (input as any).attachments
   if (rawAtts !== undefined && (!Array.isArray(rawAtts) || rawAtts.length > 4)) {
@@ -1370,36 +1370,45 @@ async function routeState(orca: OrcaWorkerApi, text: string, hasAttachments: boo
   return lines.join('\n')
 }
 
-function labelPattern(lab: string): string {
-  return lab.split(/[\s-]+/).filter(Boolean).map((w) => w.replace(/\.+$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\.?').join('[\\s-]+')
+function labelPattern(label: string): string {
+  return label.split(/[ \t]+/).map((word) => {
+    // Allow "Mr Eggbot" for "Mr. Eggbot", without treating arbitrary punctuation as optional.
+    if (/^(?:mr|mrs|ms|dr)\.?$/i.test(word)) return word.replace(/\.$/, '') + '\\.?'
+    return word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  }).join('[ \\t]+')
 }
 
-function cleanPrompt(text: string, opts: { label: string }[]): string {
-  let t = text.trim()
-  const labels = [...new Set(opts.map((o) => o.label))].sort((a, b) => b.length - a.length)
-  for (const lab of labels) {
-    const L = labelPattern(lab)
-    const tries: [RegExp, string][] = [
-      // "say hi to Mr Eggbot" -> "hi"
-      [new RegExp('^(?:say|tell|ask)\\s+(hi|hello|hey)\\s+to\\s+(?:the\\s+)?' + L + '\\b[\\s,.:\\-—]*', 'i'), '$1'],
-      // "ask Pocket Log to log my lunch" -> "log my lunch"
-      [new RegExp('^(?:ask|tell|say|send|give|route|dispatch|forward|post|file)\\s+(?:to\\s+)?(?:the\\s+)?' + L + '\\s+to\\s+', 'i'), ''],
-      // "dispatch this in handshook: fix login" -> "fix login"
-      [new RegExp('^(?:dispatch|route|send|run|do)\\s+(?:this\\s+)?(?:task\\s+|thing\\s+)?(?:in|into|to)\\s+(?:the\\s+)?' + L + '\\b[\\s,.:\\-—]*', 'i'), ''],
-      // "in handshook, fix login" -> "fix login"
-      [new RegExp('^in\\s+(?:the\\s+)?' + L + '\\b[\\s,.:\\-—]*', 'i'), ''],
-      // "send to Pocket Log: ..." / "Pocket Log: ..." / "Eggbot, do X"
-      [new RegExp('^(?:send|route|dispatch|give|file|log|post|ask|tell)\\s+(?:to\\s+)?' + L + '\\s*[:\\-—]\\s*', 'i'), ''],
-      [new RegExp('^' + L + '\\s*[:\\-—]\\s*', 'i'), ''],
-      [new RegExp('^' + L + '\\s*,\\s*', 'i'), '']
-    ]
-    for (const [pat, rep] of tries) {
-      const cleaned = t.replace(pat, rep)
-      if (cleaned !== t && cleaned.trim()) return cleaned.trim()
-    }
+function cleanAddressing(text: string, target: { value: string; label: string }): string {
+  const label = target.label.trim()
+  if (!label || /[\r\n\u2028\u2029]/.test(label)) return text
+  const space = '[ \\t]+'
+  const address = `(?:the${space})?${labelPattern(label)}`
+  // A standalone "say hi to <target>" keeps the original greeting and its punctuation.
+  const greeting = new RegExp(`^say${space}(hi|hello|hey)${space}to${space}${address}([.!?]*\\s*)$`, 'iu').exec(text)
+  if (greeting) return greeting[1] + greeting[2]
+
+  const delimiter = '(?:[ \\t]*[:,—]|[ \\t]+-)'
+  const routingVerb = `(?:dispatch|route|send|run|do)${space}`
+  const routingObject = `(?:this${space})?(?:(?:task|thing)${space})?`
+  const prefixes = [
+    // "ask Pocket Log to log my lunch"
+    `(?:ask|tell)${space}${address}${space}to`,
+    // "dispatch this task in handshook: fix login" or "in handshook, fix login"
+    `(?:${routingVerb}${routingObject}(?:in|into|to)${space}|in${space})${address}${delimiter}`,
+    // "Pocket Log: log my lunch" or "send Pocket Log: log my lunch"
+    `(?:(?:send|route|dispatch|ask|tell)${space})?${address}${delimiter}`
+  ]
+  if (target.value === 'floating') {
+    prefixes.push(`dispatch${space}a${space}floating${space}session${space}to`)
   }
-  return t
+  // Consume one separator, then copy the entire body, including its indentation.
+  const prefix = new RegExp(`^(?:${prefixes.join('|')})(?:\\r\\n|[ \\t\\r\\n])`, 'iu').exec(text)
+  if (!prefix) return text
+  const body = text.slice(prefix[0].length)
+  return body.trim() ? body : text
 }
+
+const CLEANUP_INSTRUCTIONS = 'Copy the task body verbatim, including punctuation and line breaks. Keep the original task if no explicit address is present. Examples: say hi to Mr Eggbot -> hi; ask Pocket Log to log my lunch -> log my lunch; dispatch a floating session to plan my day -> plan my day.'
 
 async function fetchJson(url: string, payload: unknown, headers: Record<string, string>, timeoutMs = 2500): Promise<any> {
   const ctl = new AbortController()
@@ -1453,7 +1462,7 @@ async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: stri
   const payload: AnyRec = {
     model,
     messages: [
-      { role: 'system', content: 'You route tasks to exactly one target and clean the instruction. Reply with JSON only: {"target":"<one of the listed values>","confidence":0..1,"cleanedPrompt":"<task text with only the routing/addressing preamble removed; keep all other wording verbatim; a greeting addressed to the target becomes just the greeting, e.g. say hi to Mr Eggbot -> hi; ask Pocket Log to log my lunch -> log my lunch; dispatch a floating session to plan my day -> plan my day>"}. Never add content that was not implied by the original.' },
+      { role: 'system', content: 'You route tasks to exactly one listed target. Reply with JSON only: {"target":"<one of the listed values>","confidence":0..1,"cleanedPrompt":"<original task or task with only explicit addressing of the chosen target removed>"}. ' + CLEANUP_INSTRUCTIONS },
       { role: 'user', content: await routeState(orca, text, hasAtt, opts) }
     ],
     temperature: 0
@@ -1471,8 +1480,8 @@ async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: stri
   const parsed = JSON.parse(cleaned)
   if (!values.includes(parsed.target)) throw new Error('invalid choice from provider')
   const conf = parseFloat(parsed.confidence)
-  const cp = typeof parsed.cleanedPrompt === 'string' ? parsed.cleanedPrompt.trim() : ''
-  return { choice: parsed.target, confidence: Number.isFinite(conf) ? Math.min(1, Math.max(0, conf)) : 0, model, cleanedPrompt: cp || undefined }
+  const cp = typeof parsed.cleanedPrompt === 'string' ? parsed.cleanedPrompt : undefined
+  return { choice: parsed.target, confidence: Number.isFinite(conf) ? Math.min(1, Math.max(0, conf)) : 0, model, cleanedPrompt: cp }
 }
 
 async function cleanupPromptLLM(text: string, targetLabel: string, ccfg: CleanupConfig, timeoutMs: number): Promise<string | null> {
@@ -1482,7 +1491,7 @@ async function cleanupPromptLLM(text: string, targetLabel: string, ccfg: Cleanup
     const payload: AnyRec = {
       model: ccfg.model,
       messages: [
-        { role: 'system', content: 'You clean a task instruction that was routed to a target. Reply with JSON only: {"cleanedPrompt":"<the task text with only the routing/addressing preamble removed; keep all other wording verbatim; a greeting addressed to the target becomes just the greeting, e.g. say hi to Mr Eggbot -> hi; ask Pocket Log to log my lunch -> log my lunch; dispatch a floating session to plan my day -> plan my day>"}. The target name is context only, not part of the task unless the task is about it. Never add content that was not implied by the original.' },
+        { role: 'system', content: 'Reply with JSON only: {"cleanedPrompt":"<original task or task with only explicit addressing of the chosen target removed>"}. ' + CLEANUP_INSTRUCTIONS },
         { role: 'user', content: 'Routed to: ' + targetLabel + '\nInstruction: ' + text }
       ],
       temperature: 0
@@ -1499,28 +1508,13 @@ async function cleanupPromptLLM(text: string, targetLabel: string, ccfg: Cleanup
     const raw = content.trim().replace(/^```(?:json)?|```$/gm, '').trim()
     try {
       const parsed = JSON.parse(raw)
-      const cp = typeof parsed?.cleanedPrompt === 'string' ? parsed.cleanedPrompt.trim() : ''
-      return cp || null
+      return typeof parsed?.cleanedPrompt === 'string' ? parsed.cleanedPrompt : null
     } catch {
       return raw.replace(/^"|"$/g, '').trim() || null
     }
   } catch {
     return null
   }
-}
-
-function rewriteOk(original: string, cleaned: unknown): boolean {
-  if (typeof cleaned !== 'string') return false
-  const c = cleaned.trim()
-  if (!c || c.length > original.trim().length + 30) return false
-  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ')
-  const greetings = ['hi', 'hello', 'hey', 'say hi', 'say hello', 'say hey']
-  if (greetings.includes(norm(c).trim().replace(/\s+/g, ' '))) return true
-  const origTokens = new Set(norm(original).split(/\s+/).filter(Boolean))
-  const toks = norm(c).split(/\s+/).filter(Boolean)
-  if (!toks.length) return false
-  const hits = toks.filter((t) => origTokens.has(t)).length
-  return hits / toks.length >= 0.5
 }
 
 async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean): Promise<any> {
@@ -1553,18 +1547,13 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
   }
   const opt = opts.find((o) => o.value === result.choice)
   const conf = Math.round(result.confidence * 1000) / 1000
-  let cleanedPrompt = cleanPrompt(text, opts)
-  if (rewriteOk(text, result.cleanedPrompt)) {
-    cleanedPrompt = String(result.cleanedPrompt).trim()
-  } else if (
-    // Jev only routes; an LLM router already cleans in the same call, so a
-    // separately configured cleanup LLM is only used with Jev.
-    provider === 'jev' &&
-    ['openai', 'openrouter', 'ollama'].includes(cleanupCfg.provider)
-  ) {
-    const llmCleaned = await cleanupPromptLLM(text, opt ? opt.label : result.choice, cleanupCfg, cfg.timeoutMs)
-    if (rewriteOk(text, llmCleaned)) cleanedPrompt = String(llmCleaned).trim()
-  }
+  // Jev only routes; an LLM router proposes cleanup in the same call.
+  const proposed = provider === 'jev' && cleanupCfg.provider !== 'off'
+    ? await cleanupPromptLLM(text, opt?.label ?? result.choice, cleanupCfg, cfg.timeoutMs)
+    : result.cleanedPrompt
+  const ruleCleaned = opt ? cleanAddressing(text, opt) : text
+  // A provider can keep the original or propose exactly the verified removal.
+  const cleanedPrompt = proposed === text || proposed === ruleCleaned ? proposed : ruleCleaned
   const out: any = {
     targetValue: conf >= cfg.threshold ? result.choice : null,
     suggestedValue: result.choice,
@@ -1657,8 +1646,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('attachment.finish', async ({ id }: { id: string }) => attachmentFinish(id))
 
   orca.panels.handle('route.classify', async ({ text, hasAttachments }: { text: string; hasAttachments?: boolean }) => {
-    const t = String(text || '').trim().slice(0, 4000)
-    if (t.length < 3) return { targetValue: null, suggestedValue: null, confidence: 0, reason: 'too_short' }
+    const t = String(text || '').slice(0, 4000)
+    if (t.trim().length < 3) return { targetValue: null, suggestedValue: null, confidence: 0, reason: 'too_short' }
     return classifyRoute(orca, t, !!hasAttachments)
   })
 
