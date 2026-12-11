@@ -94,6 +94,7 @@ export type DispatchInput = {
 
 export type RoutingSection = 'router' | 'cleanup'
 export type RoutingKeySource = 'saved in plugin' | 'environment'
+export type AddressEdit = { prefix: string; replacement: string }
 export type RoutingConfigSummary = {
   provider: string
   model: string
@@ -158,6 +159,8 @@ declare module 'orca' {
         icon?: string | null
         confidence: number
         cleanedPrompt?: string
+        /** Prefix replacement verified against the complete task, not just the preview. */
+        addressEdit?: AddressEdit
         reason?: string
         detail?: string
       }

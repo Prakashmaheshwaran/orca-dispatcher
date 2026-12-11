@@ -471,6 +471,7 @@
 
     <script>
       const $ = (id) => document.getElementById(id)
+      const MAX_PROMPT_LENGTH = 8000
       const SVG_LAYERS = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>'
       const MASCOT_EMOJI = { A: '🐧', N: '🐧', M: '🪼', E: '🦫' }
 
@@ -1357,19 +1358,26 @@
         renderAutoSummary()
       }
       async function classifyRoute() {
-        const text = $('prompt').value.trim()
-        if (routeMode !== 'auto' || parseMention($('prompt').value)) { clearRoute(); return }
-        if (text.length < 3) { clearRoute(); return }
+        const text = $('prompt').value
+        if (routeMode !== 'auto' || parseMention(text)) { clearRoute(); return }
+        if (text.length > MAX_PROMPT_LENGTH || text.trim().length < 3) { clearRoute(); return }
         const seq = ++classifySeq
         try {
           const data = await orca.plugin.request('route.classify', { text, hasAttachments: attachments.length > 0 })
           // A newer classification started, or the prompt changed while this one was in flight.
           if (seq !== classifySeq) return
-          if ($('prompt').value.trim() !== text) return
+          if ($('prompt').value !== text) return
           if (!data) return
           lastClassification = { value: data.suggestedValue || data.targetValue || null, text }
           if (data.targetValue) {
-            routeTarget = { value: data.targetValue, label: data.label, confidence: data.confidence, cleanedPrompt: data.cleanedPrompt || text, text }
+            // Older workers may return only a cleaned preview. Apply a verified edit to the original.
+            const edit = data.addressEdit
+            let prompt = text
+            if (edit && typeof edit.prefix === 'string' && edit.prefix &&
+                typeof edit.replacement === 'string' && text.startsWith(edit.prefix)) {
+              prompt = edit.replacement + text.slice(edit.prefix.length)
+            }
+            routeTarget = { value: data.targetValue, label: data.label, confidence: data.confidence, prompt, text }
             showRouteChip(data, false)
           } else if (data.suggestedValue) {
             routeTarget = null
@@ -1645,10 +1653,14 @@
       }
 
       async function dispatch() {
-        const rawText = $('prompt').value.trim()
-        if (!rawText || busy) return
+        const rawText = $('prompt').value
+        if (busy || !rawText.trim()) return
         const auto = routeMode === 'auto'
-        const explicit = resolveMention($('prompt').value) || (mention && mention.token ? mention : null)
+        const explicit = resolveMention(rawText) || (mention && mention.token ? mention : null)
+        if ((explicit?.prompt || rawText).length > MAX_PROMPT_LENGTH) {
+          setError('prompt too long (max ' + MAX_PROMPT_LENGTH + ' chars)')
+          return
+        }
         // An explicit @target is resolved locally: no classifier call at all.
         if (!explicit && auto && (!routeTarget || routeTarget.text !== rawText)) await classifyRoute()
         let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
@@ -1677,7 +1689,7 @@
           if (v === 'floating') effMode = 'floating'
           else if (v.startsWith('bot:')) { effMode = 'bot'; effBotId = v.slice(4) }
           else if (v.startsWith('project:')) { effMode = 'worktree'; effProjectId = v.slice(8) }
-          effPrompt = routeTarget.cleanedPrompt || rawText
+          effPrompt = routeTarget.prompt
         } else if (auto) {
           effMode = 'floating'
         } else if (!selectedTarget()) {
