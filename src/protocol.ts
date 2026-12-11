@@ -87,7 +87,14 @@ export type DispatchInput = {
   name?: string
   /** Launch into this existing worktree (mode: 'worktree') instead of creating one. */
   worktreeId?: string
-  attachments?: { name: string; dataUrl?: string; path?: string }[]
+  attachments?: {
+    name: string
+    dataUrl?: string
+    /** Path returned by the worker for a completed image upload. */
+    path?: string
+    /** Reuse this filename from the given job's saved attachments. */
+    sourceJobId?: string
+  }[]
   handle?: string | null
   surface?: string | null
   liveState?: LiveStateT | null
@@ -139,6 +146,8 @@ declare module 'orca' {
     'dispatch.send': { input: DispatchInput; output: { job: DispatchJob } }
     /** Open any dispatched job: worktree, floating chat or bot chat. */
     'job.open': { input: { id?: string; worktreeId?: string }; output: { ok: boolean } }
+    /** Report which of the job's saved images are still available. */
+    'job.attachments.get': { input: { id: string }; output: { attachments: { name: string; available: boolean }[] } }
     /** Send a follow-up message into a dispatched job's chat or terminal. */
     'job.followup': { input: { id: string; text: string }; output: { ok: boolean; via?: string } }
     'jobs.delete': { input: { id?: string; mode?: 'failed' | 'all' }; output: { jobs: DispatchJob[]; removed: number } }
