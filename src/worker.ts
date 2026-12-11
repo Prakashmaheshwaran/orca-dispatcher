@@ -32,7 +32,13 @@ function cleanEnv(extra?: Record<string, string>): Record<string, string> {
   return { ...env, ...(extra || {}) }
 }
 
-type OrcaOptions = { timeoutMs?: number; cleanEnv?: boolean; extraEnv?: Record<string, string>; cwd?: string }
+type OrcaOptions = {
+  timeoutMs?: number
+  cleanEnv?: boolean
+  extraEnv?: Record<string, string>
+  cwd?: string
+  signal?: AbortSignal
+}
 type OrcaReply = {
   rc: number
   parsed: AnyRec | null
@@ -55,7 +61,7 @@ function orcaInvocation(opts?: OrcaOptions) {
     execFile(
       bin,
       args,
-      { timeout: opts?.timeoutMs ?? 120000, env, cwd, maxBuffer: 32 * 1024 * 1024 },
+      { timeout: opts?.timeoutMs ?? 120000, env, cwd, maxBuffer: 32 * 1024 * 1024, signal: opts?.signal },
       (err, stdout, stderr) => {
         let parsed: AnyRec | null = null
         try {
@@ -76,8 +82,11 @@ function orcaInvocation(opts?: OrcaOptions) {
   return { run, scope }
 }
 
-function runOrca(args: string[], opts?: OrcaOptions): Promise<OrcaReply> {
-  return orcaInvocation(opts).run(args)
+async function runOrca(args: string[], opts?: OrcaOptions): Promise<OrcaReply> {
+  opts?.signal?.throwIfAborted()
+  const reply = await orcaInvocation(opts).run(args)
+  opts?.signal?.throwIfAborted()
+  return reply
 }
 
 function dig(obj: any, ...path: (string | number)[]): any {
@@ -310,8 +319,8 @@ async function runMutation(
 const modelsCache = new Map<string, { ts: number; models: ModelT[] }>()
 const readmeCache = new Map<string, string>()
 
-async function fetchProjects(): Promise<ProjectT[]> {
-  const { rc, parsed, stdout, stderr } = await runOrca(['project', 'list', '--json'], { timeoutMs: 60000 })
+async function fetchProjects(signal?: AbortSignal): Promise<ProjectT[]> {
+  const { rc, parsed, stdout, stderr } = await runOrca(['project', 'list', '--json'], { timeoutMs: 60000, signal })
   if (rc !== 0 || !parsed) throw new Error('orca project list failed: ' + (stderr || stdout || rc))
   const rows = dig(parsed, 'result', 'projects') || []
   return rows
@@ -333,18 +342,18 @@ async function fetchProjects(): Promise<ProjectT[]> {
     })
 }
 
-async function fetchAgents(): Promise<AgentT[]> {
-  const { rc, parsed, stdout, stderr } = await runOrca(['agent', 'installed', '--json'], { timeoutMs: 60000 })
+async function fetchAgents(signal?: AbortSignal): Promise<AgentT[]> {
+  const { rc, parsed, stdout, stderr } = await runOrca(['agent', 'installed', '--json'], { timeoutMs: 60000, signal })
   if (rc !== 0 || !parsed) throw new Error('orca agent installed failed: ' + (stderr || stdout || rc))
   return (dig(parsed, 'result', 'agents') || [])
     .filter((a: any) => a?.id)
     .map((a: any) => ({ id: a.id, name: a.name || a.id, default: !!a.default }))
 }
 
-async function fetchModels(agentId: string): Promise<ModelT[]> {
+async function fetchModels(agentId: string, signal?: AbortSignal): Promise<ModelT[]> {
   const hit = modelsCache.get(agentId)
   if (hit && Date.now() - hit.ts < 600000) return hit.models
-  const { rc, parsed, stdout, stderr } = await runOrca(['agent', 'models', '--agent', agentId, '--json'], { timeoutMs: 180000 })
+  const { rc, parsed, stdout, stderr } = await runOrca(['agent', 'models', '--agent', agentId, '--json'], { timeoutMs: 180000, signal })
   if (rc !== 0 || !parsed) throw new Error('orca agent models failed: ' + (stderr || stdout || rc))
   const models = (dig(parsed, 'result', 'models') || [])
     .filter((m: any) => m?.id)
@@ -378,8 +387,8 @@ async function botAvatarCodes(): Promise<Record<string, string>> {
   return codes
 }
 
-async function fetchBots(): Promise<BotT[]> {
-  const { rc, parsed, stdout, stderr } = await runOrca(['bot', 'list', '--json'], { timeoutMs: 60000 })
+async function fetchBots(signal?: AbortSignal): Promise<BotT[]> {
+  const { rc, parsed, stdout, stderr } = await runOrca(['bot', 'list', '--json'], { timeoutMs: 60000, signal })
   if (rc !== 0 || !parsed) throw new Error('orca bot list failed: ' + (stderr || stdout || rc))
   const codes = await botAvatarCodes()
   return (dig(parsed, 'result', 'bots') || [])
@@ -1115,11 +1124,14 @@ async function attachmentFinish(id: string): Promise<{ id: string; name: string;
   return { id: String(id), name, path: full, size: s.size }
 }
 
-async function saveAttachments(history: JobHistory, jobId: string, atts: NonNullable<DispatchInput['attachments']>): Promise<{ names: string[]; suffix: string }> {
+async function saveAttachments(
+  history: JobHistory, jobId: string, atts: NonNullable<DispatchInput['attachments']>, signal?: AbortSignal
+): Promise<{ names: string[]; suffix: string }> {
   const dir = attachmentsDir()
   const names: string[] = []
   let suffix = ''
   for (let i = 0; i < atts.length; i++) {
+    signal?.throwIfAborted()
     const att = atts[i]
     const label = 'attachment ' + (i + 1)
     let full: string
@@ -1146,6 +1158,7 @@ async function saveAttachments(history: JobHistory, jobId: string, atts: NonNull
       // Use the job ID so a later legacy upload cannot overwrite a recorded image.
       full = join(dir, jobId + '-' + i + '.' + ext)
       await createAttachmentsDir(dir)
+      signal?.throwIfAborted()
       await writeFile(full, blob, { flag: 'wx', mode: 0o600 })
     }
     names.push(basename(full))
@@ -1154,7 +1167,14 @@ async function saveAttachments(history: JobHistory, jobId: string, atts: NonNull
   return { names, suffix }
 }
 
-async function dispatchSend(history: JobHistory, input: DispatchInput): Promise<{ job: DispatchJob }> {
+function checkSubmissionId(submissionId: unknown): asserts submissionId is string {
+  if (typeof submissionId !== 'string' || !submissionId.trim() || submissionId.length > 128) {
+    throw new Error('invalid submission ID')
+  }
+}
+
+async function dispatchSend(history: JobHistory, input: DispatchInput, signal?: AbortSignal): Promise<{ job: DispatchJob }> {
+  signal?.throwIfAborted()
   const { orca } = history
   const prompt = String(input.prompt || '')
   const mode = String(input.mode || 'worktree').trim().toLowerCase()
@@ -1166,7 +1186,7 @@ async function dispatchSend(history: JobHistory, input: DispatchInput): Promise<
     throw new Error('attachments must be a list of at most 4 images')
   }
 
-  const projects = mode === 'worktree' || input.projectId ? await fetchProjects() : []
+  const projects = mode === 'worktree' || input.projectId ? await fetchProjects(signal) : []
   const projById = new Map(projects.map((p) => [p.id, p]))
   if (mode === 'worktree' && !projById.has(String(input.projectId || ''))) {
     throw new Error('unknown project: ' + input.projectId)
@@ -1176,7 +1196,8 @@ async function dispatchSend(history: JobHistory, input: DispatchInput): Promise<
   }
   const existingWid = mode === 'worktree' && typeof input.worktreeId === 'string' ? input.worktreeId.trim() : ''
   if (existingWid) {
-    const known = await listWorktreeRows(orca)
+    const known = await listWorktreeRows(orca, signal)
+    signal?.throwIfAborted()
     const row = known.find((w) => w.id === existingWid)
     if (!row) throw new Error('unknown worktree: ' + existingWid)
     if (row.projectId !== input.projectId) {
@@ -1218,14 +1239,14 @@ async function dispatchSend(history: JobHistory, input: DispatchInput): Promise<
 
   let agentPrompt = prompt
   if (Array.isArray(rawAtts) && rawAtts.length) {
-    const saved = await saveAttachments(history, job.id, rawAtts)
+    const saved = await saveAttachments(history, job.id, rawAtts, signal)
     job.attachments = saved.names
     agentPrompt = prompt + saved.suffix
   }
 
   let botBody = ''
   if (mode === 'bot') {
-    const bots = await fetchBots()
+    const bots = await fetchBots(signal)
     const ref = String(input.botId || input.botName || '')
     const bot = input.botId
       ? bots.find((b) => b.id === ref)
@@ -1238,7 +1259,7 @@ async function dispatchSend(history: JobHistory, input: DispatchInput): Promise<
     // Project context is opt-in: only an explicit projectId from the panel is attached.
     botBody = botDispatchBody(agentPrompt, job.projectName, input.projectId)
   } else {
-    const agents = await fetchAgents()
+    const agents = await fetchAgents(signal)
     const agentIds = agents.map((a) => a.id)
     let agent = String(input.agent || '').trim()
     if (!agent) agent = (agents.find((a) => a.default) || agents[0] || {}).id || ''
@@ -1247,7 +1268,7 @@ async function dispatchSend(history: JobHistory, input: DispatchInput): Promise<
     const modelId = String(input.modelId || '').trim()
     const effort = String(input.effort || 'default').trim().toLowerCase()
     if (modelId) {
-      const catalog = await fetchModels(agent)
+      const catalog = await fetchModels(agent, signal)
       const model = catalog.find((m) => m.id === modelId)
       if (!model) throw new Error('unknown model for ' + agent + ': ' + modelId)
       if (effort !== 'default' && !model.efforts.some((e) => e.value === effort)) {
@@ -1261,8 +1282,13 @@ async function dispatchSend(history: JobHistory, input: DispatchInput): Promise<
     }
   }
 
-  // Persist the acceptance receipt before any worktree creation, launch or send.
-  await saveJobs(history, (jobs) => [...jobs, { ...job, dispatchProgress: { stage: 'ready' } }])
+  signal?.throwIfAborted()
+  await saveJobs(history, (jobs) => {
+    // Check at the front of the write queue. Once issued, storage.set cannot be cancelled;
+    // if it commits, this job owns the dispatch even if the panel has stopped waiting.
+    signal?.throwIfAborted()
+    return [...jobs, { ...job, dispatchProgress: { stage: 'ready' } }]
+  })
 
   void (async () => {
     try {
@@ -1287,10 +1313,10 @@ async function dispatchSend(history: JobHistory, input: DispatchInput): Promise<
 /* ---------------- worktrees, open, follow-up, delete ---------------- */
 
 /** Worktrees the panel can target, from Orca's workspace list (falling back to the CLI). */
-async function listWorktreeRows(orca: OrcaWorkerApi): Promise<WorktreeT[]> {
+async function listWorktreeRows(orca: OrcaWorkerApi, signal?: AbortSignal): Promise<WorktreeT[]> {
   if (orca.host.has('workspace.list')) {
     try {
-      const res: AnyRec = await orca.host.call('workspace.list', { includeStatus: true })
+      const res: AnyRec = await orca.host.call('workspace.list', { includeStatus: true }, { signal })
       const rows: AnyRec[] = (Array.isArray(res?.workspaces) ? res.workspaces : []).filter(
         (w) => w?.id && (w.kind === 'worktree' || typeof w.kind !== 'string')
       )
@@ -1305,7 +1331,7 @@ async function listWorktreeRows(orca: OrcaWorkerApi): Promise<WorktreeT[]> {
       }
     } catch {}
   }
-  const { rc, parsed, stdout, stderr } = await runOrca(['worktree', 'list', '--json'], { timeoutMs: 60000 })
+  const { rc, parsed, stdout, stderr } = await runOrca(['worktree', 'list', '--json'], { timeoutMs: 60000, signal })
   if (rc !== 0 || !parsed) throw new Error('orca worktree list failed: ' + (stderr || stdout || rc))
   const rows: AnyRec[] = dig(parsed, 'result', 'worktrees') || []
   return rows
@@ -1840,22 +1866,34 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   const pendingSubmissions = new Map<string, Promise<{ job: DispatchJob }>>()
-  orca.panels.handle('dispatch.send', async (input: DispatchInput) => {
+  async function acceptedJob(submissionId: string): Promise<DispatchJob | null> {
+    const job = (await listJobs(history)).find((j) => j.submissionId === submissionId)
+    return job ? publicJob(job) : null
+  }
+
+  orca.panels.handle('dispatch.send', async (input: DispatchInput, context) => {
+    const signal = context?.signal
+    signal?.throwIfAborted()
     const { submissionId } = input
-    if (submissionId === undefined) return dispatchSend(history, input)
-    if (typeof submissionId !== 'string' || !submissionId.trim() || submissionId.length > 128) {
-      throw new Error('invalid submission ID')
-    }
+    if (submissionId === undefined) return dispatchSend(history, input, signal)
+    checkSubmissionId(submissionId)
     const pending = pendingSubmissions.get(submissionId)
     if (pending) return pending
 
     // Claim the ID before preparation. Completed receipts live in job history.
     const send = Promise.resolve().then(async () => {
-      const job = (await listJobs(history)).find((j) => j.submissionId === submissionId)
-      return job ? { job: publicJob(job) } : dispatchSend(history, input)
+      const job = await acceptedJob(submissionId)
+      return job ? { job } : dispatchSend(history, input, signal)
     }).finally(() => pendingSubmissions.delete(submissionId))
     pendingSubmissions.set(submissionId, send)
     return send
+  })
+
+  orca.panels.handle('dispatch.receipt', async ({ submissionId }) => {
+    checkSubmissionId(submissionId)
+    // A missing row is conclusive only after the submission stops trying to commit.
+    await pendingSubmissions.get(submissionId)?.catch(() => {})
+    return { job: await acceptedJob(submissionId) }
   })
 
   orca.panels.handle('job.open', async (input: { id?: string; worktreeId?: string }) => openJob(history, input))

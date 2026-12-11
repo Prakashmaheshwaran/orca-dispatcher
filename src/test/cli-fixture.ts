@@ -3,12 +3,16 @@ import { syncBuiltinESMExports } from 'node:module'
 import type { TestContext } from 'node:test'
 import { assert } from 'orca/testing'
 
-export function mockOrcaCli(t: TestContext, results: Record<string, unknown>, beforeReply?: (command: string) => Promise<void> | undefined) {
+export function mockOrcaCli(
+  t: TestContext, results: Record<string, unknown>,
+  beforeReply?: (command: string, signal?: AbortSignal) => Promise<void> | undefined
+) {
   const previousCli = process.env.ORCA_CLI_COMMAND
   process.env.ORCA_CLI_COMMAND = './dispatcher-fixture-only'
   const calls: string[][] = []
   const exec = t.mock.method(childProcess, 'execFile', (
-    _file: string, args: string[], _options: unknown, callback: (error: null, stdout: string, stderr: string) => void
+    _file: string, args: string[], options: { signal?: AbortSignal },
+    callback: (error: null, stdout: string, stderr: string) => void
   ) => {
     calls.push(args)
     const command = args.slice(0, 2).join(' ')
@@ -18,7 +22,7 @@ export function mockOrcaCli(t: TestContext, results: Record<string, unknown>, be
       const result = typeof fixture === 'function' ? fixture(args) : fixture
       callback(null, JSON.stringify({ result }), '')
     }
-    const wait = beforeReply?.(command)
+    const wait = beforeReply?.(command, options.signal)
     if (wait) void wait.then(reply)
     else reply()
     return new childProcess.ChildProcess()
