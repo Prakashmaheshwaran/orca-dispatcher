@@ -31,28 +31,44 @@ function cleanEnv(extra?: Record<string, string>): Record<string, string> {
   return { ...env, ...(extra || {}) }
 }
 
-async function runOrca(
-  args: string[],
-  opts?: { timeoutMs?: number; cleanEnv?: boolean; extraEnv?: Record<string, string>; cwd?: string }
-): Promise<{ rc: number; parsed: AnyRec | null; stdout: string; stderr: string }> {
-  const env = opts?.cleanEnv ? cleanEnv(opts.extraEnv) : opts?.extraEnv ? cleanEnv(opts.extraEnv) : undefined
-  return new Promise((resolve) => {
+type OrcaOptions = { timeoutMs?: number; cleanEnv?: boolean; extraEnv?: Record<string, string>; cwd?: string }
+type OrcaReply = {
+  rc: number
+  parsed: AnyRec | null
+  stdout: string
+  stderr: string
+  signal: string | null
+  killed: boolean
+}
+
+function jsonRecord(value: unknown): AnyRec | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as AnyRec : null
+}
+
+function orcaInvocation(opts?: OrcaOptions): (args: string[]) => Promise<OrcaReply> {
+  // Recovery must use the original CLI, directory, environment (including host), and caller.
+  const bin = orcaBin()
+  const env = opts?.cleanEnv || opts?.extraEnv ? cleanEnv(opts.extraEnv) : { ...process.env }
+  const cwd = opts?.cwd ?? process.cwd()
+  return (args) => new Promise((resolve) => {
     execFile(
-      orcaBin(),
+      bin,
       args,
-      { timeout: opts?.timeoutMs ?? 120000, env, cwd: opts?.cwd, maxBuffer: 32 * 1024 * 1024 },
-      (err: any, stdout: string, stderr: string) => {
+      { timeout: opts?.timeoutMs ?? 120000, env, cwd, maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout, stderr) => {
         let parsed: AnyRec | null = null
         try {
-          parsed = JSON.parse(String(stdout || ''))
-        } catch {
-          parsed = null
-        }
+          parsed = jsonRecord(JSON.parse(stdout))
+        } catch {}
         const rc = err ? (typeof err.code === 'number' ? err.code : 1) : 0
-        resolve({ rc, parsed, stdout: String(stdout || ''), stderr: String(stderr || '') })
+        resolve({ rc, parsed, stdout, stderr, signal: err?.signal ?? null, killed: !!err?.killed })
       }
     )
   })
+}
+
+function runOrca(args: string[], opts?: OrcaOptions): Promise<OrcaReply> {
+  return orcaInvocation(opts)(args)
 }
 
 function dig(obj: any, ...path: (string | number)[]): any {
@@ -62,17 +78,6 @@ function dig(obj: any, ...path: (string | number)[]): any {
     cur = cur[k as any]
   }
   return cur
-}
-
-function findFirst(obj: any, key: string): any {
-  if (obj && typeof obj === 'object') {
-    if (key in obj && obj[key]) return obj[key]
-    for (const v of Object.values(obj)) {
-      const f = findFirst(v, key)
-      if (f) return f
-    }
-  }
-  return undefined
 }
 
 function findTermHandle(obj: any): string | null {
@@ -96,10 +101,10 @@ function orcaError(parsed: any, out: string, err: string, rc: number): string {
   return String(m).slice(0, 500)
 }
 
-function worktreeIdFrom(result: any): string | undefined {
-  let wid = dig(result, 'worktree', 'id') || result?.worktreeId || findFirst(result, 'worktreeId')
-  if (!wid && typeof result?.id === 'string' && result.id.includes('::')) wid = result.id
-  return wid
+function worktreeIdFrom(result?: AnyRec): string | undefined {
+  const ids = [result?.worktree?.id, result?.worktreeId, result?.launch?.worktreeId]
+  if (typeof result?.id === 'string' && result.id.includes('::')) ids.push(result.id)
+  return ids.find((id) => typeof id === 'string' && id.trim())
 }
 
 const SESSION_ADDRESS_PREFIX = 'orca_session_id:'
@@ -137,6 +142,143 @@ function launchRecipientFrom(result: AnyRec): Pick<DispatchJob, 'handle' | 'surf
   // Pre-outcome worktree creation returned this dedicated field for a terminal agent.
   const handle = outcome == null ? terminalHandle(result.agentTerminalHandle) : null
   return { surface: handle ? 'terminal' : null, handle }
+}
+
+/* ---------------- CLI mutation receipts and recovery ---------------- */
+
+type Mutation = 'create' | 'launch' | 'chat' | 'handoff'
+type MutationReply = { status: 'confirmed'; result: AnyRec }
+  | { status: 'failed' | 'unknown'; error: string; partial?: AnyRec }
+
+function resultFrom(reply: OrcaReply): AnyRec | null {
+  const parsed = reply.parsed
+  if (!parsed || (parsed.ok !== undefined && parsed.ok !== true) || parsed.error) return null
+  if (Object.hasOwn(parsed, 'result')) return jsonRecord(parsed.result)
+  return parsed.ok === undefined ? parsed : null
+}
+
+function receivedReceipt(reply: OrcaReply): boolean {
+  return reply.rc === 0 && !reply.killed && !reply.signal
+}
+
+function chatRequestId(result: AnyRec): string | undefined {
+  const id = result.receipt?.requestId ?? result.requestId
+  return typeof id === 'string' && id.trim() ? id : undefined
+}
+
+function handoffMessageId(result: AnyRec): string | undefined {
+  const legacyId = typeof result.id === 'string' && result.id.startsWith('msg_') ? result.id : undefined
+  const id = result.message?.id ?? result.messageId ?? legacyId
+  return typeof id === 'string' && id.trim() ? id : undefined
+}
+
+function confirmsMutation(kind: Mutation, result: AnyRec): boolean {
+  switch (kind) {
+    case 'create': return !!worktreeIdFrom(result)
+    case 'launch': {
+      const prompt = (result.launch ?? result).prompt
+      return !!launchRecipientFrom(result).handle &&
+        (prompt === undefined || prompt?.outcome === 'journaled' || prompt?.outcome === 'handed-to-terminal')
+    }
+    case 'chat': return (result.status === undefined || result.status === 'accepted') && !!chatRequestId(result)
+    case 'handoff': return !!handoffMessageId(result)
+  }
+}
+
+const UNKNOWN_DELIVERY_CODES = new Set([
+  'agent_session_operation_unknown', 'agent_session_operation_expired', 'retry_not_replayable',
+  'operation_unknown', 'delivery_in_progress'
+])
+const TRANSPORT_ERRORS = new Set(['runtime_timeout', 'runtime_unavailable', 'remote_runtime_unavailable', 'invalid_runtime_response'])
+const CHAT_REFUSALS = new Set([
+  'agent_unknown', 'agent_provider_id', 'agent_terminal_handle', 'agent_invalid_id',
+  'agent_unavailable', 'agent_terminal_unsupported', 'agent_send_unkeyed'
+])
+const HANDOFF_CALLER_REFUSALS = new Set(['no_active_sender_terminal', 'session_caller_not_live'])
+const LAUNCH_PREFERENCE_REFUSAL = /^Agent .+ (?:does not support launch-time model selection\.|only supports --model and --effort in Chat mode\.|model .+ does not support effort .+\.|cannot apply the requested launch preferences\.)/
+
+function refusedBeforeAcceptance(kind: Mutation, reply: OrcaReply): boolean {
+  const error = reply.parsed?.ok === false ? jsonRecord(reply.parsed.error) : null
+  if (!error || reply.signal || reply.killed || UNKNOWN_DELIVERY_CODES.has(error.code)) return false
+  const data = error.data
+  if (data?.launchOutcome === 'unknown' || data?.worktreeCreateOutcome === 'unknown' ||
+      data?.recovery?.disposition === 'outcome_unknown' || data?.recovery?.disposition === 'in_progress') return false
+  if (data?.requestSent === false) return true
+  if (TRANSPORT_ERRORS.has(error.code)) return false
+  if (data?.effectsApplied === false) return true
+  const message = typeof error.message === 'string' ? error.message : ''
+  if (kind === 'chat') {
+    return CHAT_REFUSALS.has(error.code) ||
+      (error.code === 'incompatible_runtime' && message.endsWith(' Nothing was sent.'))
+  }
+  if (kind === 'handoff') return HANDOFF_CALLER_REFUSALS.has(error.code)
+  if (error.code === 'LINEAGE_PARENT_AMBIGUOUS') return true
+  if (kind === 'create') return false
+  // These are the CLI's launch validation refusals, before creating a workspace or starting an agent.
+  return error.code === 'capability_unsupported' ||
+    (error.code === 'invalid_argument' && LAUNCH_PREFERENCE_REFUSAL.test(message)) ||
+    (error.code === 'incompatible_runtime' && /^This Orca host cannot start .+ on a chosen model\./.test(message))
+}
+
+function replayId(kind: Mutation, reply: OrcaReply, result: AnyRec | null): string | undefined {
+  const data = reply.parsed?.error?.data
+  // Use only known receipt fields, never a top-level RPC ID or command text from a diagnostic.
+  let id: unknown
+  if (kind === 'launch') id = data?.operationId ?? (result?.launch ?? result)?.operationId
+  else if (kind === 'create') id = data?.requestId
+  else id = data?.orchestrationRequestId ?? (kind === 'chat' && result ? chatRequestId(result) : undefined)
+  // IDs are passed as data; a damaged value must never be interpreted as a flag.
+  return typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(id) ? id : undefined
+}
+
+function mutationError(reply: OrcaReply, result: AnyRec | null): string {
+  const message = reply.parsed?.error?.message
+  if (typeof message === 'string' && message.trim()) return message.split('\n')[0].slice(0, 350)
+  const promptOutcome = (result?.launch ?? result)?.prompt?.outcome
+  if (promptOutcome === 'not-delivered') return 'Orca started the agent but did not deliver its prompt.'
+  if (promptOutcome === 'unconfirmed') return 'Orca started the agent but could not confirm its prompt.'
+  if (reply.signal) return 'Orca CLI was terminated (' + reply.signal + ') before confirming the result.'
+  return 'Orca did not return a valid receipt.'
+}
+
+async function runMutation(kind: Mutation, args: string[], opts: OrcaOptions): Promise<MutationReply> {
+  const run = orcaInvocation(opts)
+  const reply = await run(args)
+  const result = resultFrom(reply)
+  if (receivedReceipt(reply) && result && confirmsMutation(kind, result)) return { status: 'confirmed', result }
+  const error = mutationError(reply, result)
+  if (refusedBeforeAcceptance(kind, reply)) return { status: 'failed', error }
+
+  const id = replayId(kind, reply, result)
+  if (id && reply.parsed?.error?.data?.retrySafe !== false) {
+    if (kind === 'handoff') {
+      // The CLI's handoff retry can send if the receipt is gone. Read the receipt without mutating.
+      const checked = await run(['orchestration', 'request-show', '--request', id, '--json'])
+      const lookup = resultFrom(checked)
+      const receipt = jsonRecord(lookup?.receipt)
+      if (receivedReceipt(checked) && lookup?.requestId === id &&
+          lookup.method === 'orchestration.send' && lookup.state === 'completed' &&
+          receipt && confirmsMutation(kind, receipt)) {
+        return { status: 'confirmed', result: receipt }
+      }
+    } else {
+      const flag = kind === 'launch' ? '--retry-launch' : '--retry-request'
+      const replay = await run([...args, flag, id])
+      const recovered = resultFrom(replay)
+      const recoveredId = replayId(kind, replay, recovered)
+      const matches = !recoveredId || recoveredId === id
+      if (receivedReceipt(replay) && recovered && matches && confirmsMutation(kind, recovered)) {
+        return { status: 'confirmed', result: recovered }
+      }
+      // A refusal of the replay says nothing about whether the original request took effect.
+      return {
+        status: 'unknown',
+        error: 'Delivery unknown: ' + (matches ? mutationError(replay, recovered) : 'Orca returned a different replay ID.'),
+        partial: (matches ? recovered : null) ?? result ?? undefined
+      }
+    }
+  }
+  return { status: 'unknown', error: 'Delivery unknown: ' + error, partial: result ?? undefined }
 }
 
 /* ---------------- catalog fetchers ---------------- */
@@ -285,6 +427,7 @@ function publishJobs(orca: OrcaWorkerApi, jobs: DispatchJob[]): void {
 function liveCounts(jobs: DispatchJob[]): Record<LiveStateT, number> {
   const counts: Record<LiveStateT, number> = { working: 0, blocked: 0, waiting: 0, done: 0 }
   for (const j of jobs) {
+    if (j.status === 'unknown') continue
     if (j.liveState && LIVE_STATES.includes(j.liveState)) counts[j.liveState]++
   }
   return counts
@@ -352,7 +495,7 @@ async function setJobLive(orca: OrcaWorkerApi, job: DispatchJob, state: LiveStat
 function jobForStatusEvent(jobs: DispatchJob[], ev: AnyRec): DispatchJob | null {
   let byWorkspace: DispatchJob | null = null
   for (const job of jobs) {
-    if (job.status === 'failed') continue
+    if (job.status === 'failed' || job.status === 'unknown') continue
     const wid = job.worktreeId || ''
     const handle = job.handle || ''
     if (handle && ev.terminalId && ev.terminalId === handle) return job
@@ -384,7 +527,7 @@ async function reconcileLiveStatus(orca: OrcaWorkerApi, force = false): Promise<
   if (!force && now - lastReconcileAt < 5000) return
   lastReconcileAt = now
   const jobs = await listJobs(orca)
-  const tracked = jobs.filter((j) => j.status !== 'failed')
+  const tracked = jobs.filter((j) => j.status !== 'failed' && j.status !== 'unknown')
   if (!tracked.length) return
   let changed = false
   if (orca.host.has('workspace.list')) {
@@ -584,141 +727,76 @@ function modelAttempts(job: DispatchJob): { mdl?: string; eff?: string; note: st
 
 async function doWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
   if (job.existingWorktree && job.worktreeId) {
-    await doExistingWorktree(orca, job, agentPrompt)
-    return
-  }
-  if (!job.modelId) {
-    const args = [
-      'worktree', 'create',
-      '--project', job.projectId!,
-      '--name', job.name,
-      '--no-parent',
-      '--agent', job.agent!,
-      '--prompt', agentPrompt,
-      '--json'
-    ]
-    const { rc, parsed, stdout, stderr } = await runOrca(args, { timeoutMs: 300000 })
-    if (rc === 0 && parsed && parsed.ok !== false) {
-      const result = parsed.result || parsed
-      const wid = worktreeIdFrom(result)
-      const recipient = launchRecipientFrom(result)
-      await closeSeededShell(wid, job.name, recipient.handle)
-      await updateJob(orca, job.id, {
-        status: 'dispatched',
-        worktreeId: wid || null,
-        ...recipient,
-        error: null
-      })
-    } else {
-      await updateJob(orca, job.id, { status: 'failed', error: orcaError(parsed, stdout, stderr, rc) })
-    }
-    return
+    return launchInWorkspace(orca, job, agentPrompt, job.worktreeId)
   }
   // Orca refuses --model for OpenCode on a NEW worktree: create bare first,
   // then launch the agent into it with the model.
-  const created = await runOrca(
-    ['worktree', 'create', '--project', job.projectId!, '--name', job.name, '--no-parent', '--json'],
-    { timeoutMs: 300000 }
-  )
-  if (created.rc !== 0 || !created.parsed || created.parsed.ok === false) {
-    await updateJob(orca, job.id, { status: 'failed', error: orcaError(created.parsed, created.stdout, created.stderr, created.rc) })
-    return
+  const bare = !!job.modelId
+  const args = ['worktree', 'create', '--project', job.projectId!, '--name', job.name, '--no-parent']
+  if (!bare) args.push('--agent', job.agent!, ...promptArgs(agentPrompt))
+  args.push('--json')
+  // Orca's create RPC can take 10 minutes. Give the CLI time to return its replay ID.
+  const created = await runMutation(bare ? 'create' : 'launch', args, { timeoutMs: 12 * 60_000 })
+  if (created.status !== 'confirmed') {
+    return updateJob(orca, job.id, {
+      status: created.status,
+      worktreeId: worktreeIdFrom(created.partial) || null,
+      error: created.error
+    })
   }
-  const wid = worktreeIdFrom(created.parsed.result || created.parsed)
-  if (!wid) {
-    await updateJob(orca, job.id, { status: 'failed', error: 'worktree created but its id was not returned' })
-    return
-  }
-  let lastError = ''
-  for (const att of modelAttempts(job)) {
-    const args = ['agent', 'launch', '--agent', job.agent!, '--worktree', 'id:' + wid]
-    if (att.mdl) {
-      args.push('--model', att.mdl)
-      if (att.eff) args.push('--effort', att.eff)
-    }
-    args.push('--prompt', agentPrompt, '--json')
-    const r = await runOrca(args, { timeoutMs: 300000 })
-    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) {
-      const res2 = r.parsed.result || r.parsed
-      const recipient = launchRecipientFrom(res2)
-      await closeSeededShell(wid, job.name, recipient.handle)
-      await updateJob(orca, job.id, {
-        status: 'dispatched',
-        worktreeId: wid,
-        ...recipient,
-        note: att.note,
-        error: null
-      })
-      return
-    }
-    lastError = orcaError(r.parsed, r.stdout, r.stderr, r.rc)
-    if (r.rc === 124) break
-  }
+  const wid = worktreeIdFrom(created.result)
+  if (bare && wid) return launchInWorkspace(orca, job, agentPrompt, wid)
+  const recipient = launchRecipientFrom(created.result)
   await updateJob(orca, job.id, {
-    status: 'failed',
-    worktreeId: wid,
-    error: 'worktree created, but agent launch failed: ' + lastError
+    status: 'dispatched',
+    worktreeId: wid || null,
+    ...recipient,
+    error: null
   })
+  await closeSeededShell(wid, job.name, recipient.handle).catch(() => {})
 }
 
-async function doExistingWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
-  const wid = String(job.worktreeId || '')
-  let lastError = ''
-  for (const att of modelAttempts(job)) {
-    const args = ['agent', 'launch', '--agent', job.agent!, '--worktree', 'id:' + wid]
-    if (att.mdl) {
-      args.push('--model', att.mdl)
-      if (att.eff) args.push('--effort', att.eff)
-    }
-    args.push('--prompt', agentPrompt, '--json')
-    const r = await runOrca(args, { timeoutMs: 300000 })
-    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) {
-      const result = r.parsed.result || r.parsed
-      // Never close the worktree's existing terminals: the person is working there.
-      await updateJob(orca, job.id, {
-        status: 'dispatched',
-        worktreeId: wid,
-        ...launchRecipientFrom(result),
-        note: 'existing worktree · ' + att.note,
-        error: null
-      })
-      return
-    }
-    lastError = orcaError(r.parsed, r.stdout, r.stderr, r.rc)
-    if (r.rc === 124) break
-  }
-  await updateJob(orca, job.id, {
-    status: 'failed',
-    worktreeId: wid,
-    error: 'existing worktree, but agent launch failed: ' + lastError
-  })
+function promptArgs(prompt: string): string[] {
+  return prompt.startsWith('--') ? ['--prompt=' + prompt] : ['--prompt', prompt]
 }
 
-async function doFloating(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
-  let lastError = ''
-  for (const att of modelAttempts(job)) {
-    const args = ['agent', 'launch', '--worktree', 'id:global-floating-terminal', '--agent', job.agent!]
+async function launchInWorkspace(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string, wid: string): Promise<void> {
+  const floating = job.mode === 'floating'
+  const attempts = modelAttempts(job)
+  for (const [index, att] of attempts.entries()) {
+    const args = floating
+      ? ['agent', 'launch', '--worktree', 'id:' + wid, '--agent', job.agent!]
+      : ['agent', 'launch', '--agent', job.agent!, '--worktree', 'id:' + wid]
     if (att.mdl) {
       args.push('--model', att.mdl)
       if (att.eff) args.push('--effort', att.eff)
     }
-    args.push('--prompt', agentPrompt, '--json')
-    const r = await runOrca(args, { timeoutMs: 180000, cleanEnv: true })
-    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) {
-      const result = r.parsed.result || r.parsed
-      await updateJob(orca, job.id, {
-        status: 'dispatched',
-        worktreeId: result.worktreeId || 'global-floating-terminal',
-        ...launchRecipientFrom(result),
-        note: att.note === 'agent default' ? 'floating window chat' : att.note,
-        error: null
+    args.push(...promptArgs(agentPrompt), '--json')
+    const launch = await runMutation('launch', args, { timeoutMs: floating ? 180000 : 300000, cleanEnv: floating })
+    if (launch.status !== 'confirmed') {
+      if (launch.status === 'failed' && index + 1 < attempts.length) continue
+      return updateJob(orca, job.id, {
+        status: launch.status,
+        worktreeId: wid,
+        error: launch.error
       })
-      return
     }
-    lastError = orcaError(r.parsed, r.stdout, r.stderr, r.rc)
-    if (r.rc === 124) break
+    const recipient = launchRecipientFrom(launch.result)
+    let note = att.note
+    if (job.existingWorktree) note = 'existing worktree · ' + note
+    else if (floating && note === 'agent default') note = 'floating window chat'
+    await updateJob(orca, job.id, {
+      status: 'dispatched',
+      worktreeId: floating ? worktreeIdFrom(launch.result) || wid : wid,
+      ...recipient,
+      note,
+      error: null
+    })
+    if (!floating && !job.existingWorktree) {
+      await closeSeededShell(wid, job.name, recipient.handle).catch(() => {})
+    }
+    return
   }
-  await updateJob(orca, job.id, { status: 'failed', error: lastError })
 }
 
 /** The body a bot receives: the prompt, optionally prefixed with explicit project context. */
@@ -731,69 +809,58 @@ export function botDispatchBody(prompt: string, projectName: string | null, proj
 async function doBot(orca: OrcaWorkerApi, job: DispatchJob, bodyText: string): Promise<void> {
   const homeSid = job.botId ? await botHomeSession(orca, job.botId, job.botName || '') : null
   if (homeSid) {
-    const { rc, parsed, stdout, stderr } = await runOrca(
-      ['agent', 'send', 'orca_session_id:' + homeSid, bodyText, '--json'],
+    const address = 'orca_session_id:' + homeSid
+    const sent = await runMutation(
+      'chat', ['agent', 'send', address, '--text=' + bodyText, '--json'],
       { timeoutMs: 120000 }
     )
-    if (rc === 0 && parsed && parsed.ok !== false) {
-      const result = parsed.result || parsed
-      await updateJob(orca, job.id, {
+    if (sent.status === 'confirmed') {
+      return updateJob(orca, job.id, {
         status: 'dispatched',
-        handle: result.requestId || findFirst(result, 'requestId') || result.id || null,
+        handle: chatRequestId(sent.result) || null,
         surface: 'home-chat',
-        botChatId: 'orca_session_id:' + homeSid,
+        botChatId: address,
         note: 'normal message to Home chat',
         error: null
       })
-      return
     }
-    if (rc === 124) {
-      await updateJob(orca, job.id, { status: 'failed', error: 'agent send to Home chat timed out (message may have landed)' })
-      return
+    if (sent.status === 'unknown') {
+      return updateJob(orca, job.id, { status: sent.status, botChatId: address, error: sent.error })
     }
-    // Pre-acceptance failure: fall through to the handoff path below.
   }
   const base = [
     'orchestration', 'send',
     '--to', 'bot:' + (job.botId || job.botName || ''),
     '--type', 'handoff',
     '--subject', job.name,
-    '--body', bodyText
+    '--body=' + bodyText
   ]
   const attempts: { from?: string; note: string }[] = []
   const dispatcher = await ensureDispatcher(orca)
   if (dispatcher) attempts.push({ from: dispatcher, note: 'direct via dispatcher' })
   attempts.push({ note: 'via launching session (fallback)' })
-  let lastError = ''
   for (const att of attempts) {
     const args = [...base]
     if (att.from) args.push('--from', att.from)
     // The concise receipt omits the chat address that received the handoff.
     args.push('--full', '--json')
-    const r = await runOrca(args, { timeoutMs: 180000, cleanEnv: !!att.from })
-    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) {
-      const result = r.parsed.result || r.parsed
-      const messageId = result.id || findFirst(result, 'messageId') || dig(result, 'message', 'id')
-      await updateJob(orca, job.id, {
-        status: 'dispatched',
-        handle: recordedSessionAddress(dig(result, 'message', 'to_handle')),
-        surface: 'bot-chat',
-        note: att.note,
-        error: null
-      })
-      if (!homeSid && job.botId) {
-        void learnHome(orca, job.botId, job.botName || '', String(messageId || '')).catch(() => {})
-      }
-      return
+    const sent = await runMutation('handoff', args, { timeoutMs: 180000, cleanEnv: !!att.from })
+    if (sent.status !== 'confirmed') {
+      if (att.from && sent.status === 'failed') continue
+      return updateJob(orca, job.id, { status: sent.status, error: sent.error })
     }
-    lastError = orcaError(r.parsed, r.stdout, r.stderr, r.rc)
-    const lowered = lastError.toLowerCase()
-    if (att.from && r.rc !== 124 && ['from', 'caller', 'identity', 'session', 'handle', 'stale', 'not found', 'no such'].some((k) => lowered.includes(k))) {
-      continue
+    await updateJob(orca, job.id, {
+      status: 'dispatched',
+      handle: recordedSessionAddress(sent.result.message?.to_handle),
+      surface: 'bot-chat',
+      note: att.note,
+      error: null
+    })
+    if (!homeSid && job.botId) {
+      void learnHome(orca, job.botId, job.botName || '', handoffMessageId(sent.result)!).catch(() => {})
     }
-    break
+    return
   }
-  await updateJob(orca, job.id, { status: 'failed', error: lastError })
 }
 
 function attachmentsDir(): string {
@@ -1024,10 +1091,10 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
   void (async () => {
     try {
       if (mode === 'worktree') await doWorktree(orca, job, agentPrompt)
-      else if (mode === 'floating') await doFloating(orca, job, agentPrompt)
+      else if (mode === 'floating') await launchInWorkspace(orca, job, agentPrompt, 'global-floating-terminal')
       else await doBot(orca, job, botBody)
     } catch (e) {
-      await updateJob(orca, job.id, { status: 'failed', error: String((e as any)?.message || e).slice(0, 500) })
+      await updateJob(orca, job.id, { status: 'unknown', error: 'Delivery unknown: ' + String((e as any)?.message || e).slice(0, 350) })
     }
   })()
   return { job: { ...job } }
@@ -1146,13 +1213,15 @@ async function openJob(orca: OrcaWorkerApi, input: { id?: string; worktreeId?: s
 }
 
 async function sendChatFollowup(address: string, text: string): Promise<void> {
-  const { rc, parsed, stdout, stderr } = await runOrca(['agent', 'send', address, '--text=' + text, '--json'], {
+  const sent = await runMutation('chat', ['agent', 'send', address, '--text=' + text, '--json'], {
     timeoutMs: 120000
   })
-  if (rc === 124) throw new Error('follow-up timed out (the message may have landed)')
-  if (rc !== 0 || !parsed || parsed.ok === false) {
-    throw new Error('follow-up to the original chat failed: ' + orcaError(parsed, stdout, stderr, rc))
-  }
+  requireFollowupReceipt(sent)
+}
+
+function requireFollowupReceipt(sent: MutationReply): void {
+  if (sent.status === 'failed') throw new Error('Follow-up was not sent: ' + sent.error)
+  if (sent.status === 'unknown') throw new Error(sent.error + ' Check the original conversation before sending again.')
 }
 
 /** Sends a follow-up into the dispatched job's chat session, terminal or bot chat. */
@@ -1177,12 +1246,12 @@ async function followupJob(orca: OrcaWorkerApi, input: { id: string; text: strin
 
   const terminal = job.surface === 'terminal' ? terminalHandle(job.handle) : null
   if (terminal) {
-    const r = await runOrca(
-      ['orchestration', 'send', '--to', terminal, '--type', 'handoff', '--subject=' + (job.name || 'Follow-up'), '--body=' + text, '--json'],
+    const sent = await runMutation(
+      'handoff', ['orchestration', 'send', '--to', terminal, '--type', 'handoff', '--subject=' + (job.name || 'Follow-up'), '--body=' + text, '--json'],
       { timeoutMs: 120000 }
     )
-    if (r.rc === 0 && r.parsed && r.parsed.ok !== false) return { ok: true, via: 'terminal handoff' }
-    throw new Error(orcaError(r.parsed, r.stdout, r.stderr, r.rc))
+    requireFollowupReceipt(sent)
+    return { ok: true, via: 'terminal handoff' }
   }
   throw new Error('this job has no verified original chat or terminal recipient')
 }

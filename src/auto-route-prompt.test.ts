@@ -25,7 +25,7 @@ async function mountFixture(t: TestContext, proposeCleanup?: (preview: string) =
     'agent installed': { agents: [{ id: 'fixture-agent', default: true }] },
     'agent models': { models: [] },
     'worktree list': { worktrees: [] },
-    'worktree create': { worktreeId: 'fixture-worktree' },
+    'worktree create': { worktreeId: 'fixture-worktree', agentTerminalHandle: 'term_fixture' },
     'terminal list': { terminals: [] }
   }
   const exec = t.mock.method(childProcess, 'execFile', (
@@ -105,6 +105,8 @@ async function mountPanel(worker: TestWorker) {
   const classified: string[] = []
   const submitted: DispatchInput[] = []
   const pending: Promise<unknown>[] = []
+  const listeners = new Map<string, (payload: unknown) => void>()
+  let nextPost = 0
   let timer: (() => void) | undefined
   const bridge = { legacy: false }
   const context = createContext({
@@ -122,6 +124,7 @@ async function mountPanel(worker: TestWorker) {
     setInterval() {},
     orca: {
       plugin: {
+        on(name: string, listener: (payload: unknown) => void) { listeners.set(name, listener) },
         request(name: string, input?: unknown) {
           const body = input === undefined ? undefined : JSON.parse(JSON.stringify(input))
           if (name === 'route.classify') classified.push(body.text)
@@ -144,6 +147,8 @@ async function mountPanel(worker: TestWorker) {
       await new Promise<void>((resolve) => setImmediate(resolve))
     }
     pending.length = 0
+    for (const post of worker.posts.slice(nextPost)) listeners.get(post.event)?.(structuredClone(post.payload))
+    nextPost = worker.posts.length
   }
   await runInContext(script, context)
   await settle()

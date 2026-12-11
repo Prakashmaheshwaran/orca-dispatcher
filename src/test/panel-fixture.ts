@@ -50,6 +50,10 @@ export async function mountPanel(worker: TestWorker, hooks?: {
   const timers = new Map<number, () => void>()
   let timerId = 0
   let nextPost = 0
+  function deliverPosts() {
+    for (const post of worker.posts.slice(nextPost)) listeners.get(post.event)?.(structuredClone(post.payload))
+    nextPost = worker.posts.length
+  }
   const context = createContext({
     document: {
       getElementById: element,
@@ -75,8 +79,7 @@ export async function mountPanel(worker: TestWorker, hooks?: {
             await hooks?.beforeRequest?.(name)
             const output = await worker.request(name, copy)
             // Deliver any jobs.updated posts before returning the direct response.
-            for (const post of worker.posts.slice(nextPost)) listeners.get(post.event)?.(structuredClone(post.payload))
-            nextPost = worker.posts.length
+            deliverPosts()
             await hooks?.afterRequest?.(name)
             return output
           })()
@@ -99,7 +102,7 @@ export async function mountPanel(worker: TestWorker, hooks?: {
   const prompt = element('prompt')
   const dispatch = element('dispatchBtn')
   return {
-    element, prompt, dispatch, requests,
+    element, prompt, dispatch, requests, deliverPosts,
     type(text: string) { prompt.value = text; prompt.emit('input') },
     enter() { prompt.emit('keydown', { key: 'Enter' }) },
     runTimers() {

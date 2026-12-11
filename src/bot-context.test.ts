@@ -236,7 +236,7 @@ function delivery(bot: typeof alpha, prompt: string, project?: typeof pine): Dis
 
 function cliSend(bot: typeof alpha, prompt: string, project?: typeof pine) {
   const body = project ? `Project context: ${project.displayName} (${project.id})\n\n${prompt}` : prompt
-  return ['agent', 'send', bot.session, body, '--json']
+  return ['agent', 'send', bot.session, '--text=' + body, '--json']
 }
 
 test('a visible manual opt-in is used once and clearing or unchecking a draft removes it', async (t) => {

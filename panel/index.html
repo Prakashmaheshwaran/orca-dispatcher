@@ -506,6 +506,7 @@
       let classifySeq = 0
       let followupFor = null
       let followupDraft = {}
+      const pendingFollowups = new Set()
 
       function initials(name) {
         return String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?'
@@ -982,6 +983,7 @@
       }
       function jobLiveLabel(j) {
         if (j.status === 'failed') return { label: 'failed', cls: 'bad' }
+        if (j.status === 'unknown') return { label: 'delivery unknown', cls: 'warn' }
         if (j.status === 'dispatching') return { label: 'dispatching', cls: 'busy' }
         if (j.liveState === 'done') return { label: 'done', cls: 'ok' }
         if (j.liveState === 'working') return { label: 'working', cls: 'busy' }
@@ -1033,15 +1035,20 @@
       }
       async function sendFollowup(j, text) {
         const value = String(text || '').trim()
-        if (!value) return
+        if (!value || pendingFollowups.has(j.id)) return
+        pendingFollowups.add(j.id)
+        renderJobs()
         try {
           const out = await orca.plugin.request('job.followup', { id: j.id, text: value })
-          followupFor = null
+          if (followupFor === j.id) followupFor = null
+          delete followupDraft[j.id]
           setError('')
           j.note = 'follow-up sent · ' + ((out && out.via) || 'ok')
-          renderJobs()
         } catch (e) {
           setError(e && e.message ? e.message : String(e))
+        } finally {
+          pendingFollowups.delete(j.id)
+          renderJobs()
         }
       }
       function retryJob(j) {
@@ -1159,6 +1166,7 @@
           const meta = document.createElement('div')
           meta.className = 'jobMeta'
           meta.textContent = jobMeta(j)
+          if (j.error) meta.title = j.error
           grow.append(title, meta)
           main.appendChild(grow)
           if (jobCanOpen(j)) main.addEventListener('click', () => { void openJob(j) })
@@ -1167,13 +1175,16 @@
           const actions = document.createElement('div')
           actions.className = 'jobActions'
           const failed = j.status === 'failed'
-          const resendTitle = failed ? 'Re-dispatch with the same mode, target, agent, model and prompt' : 'Dispatch a fresh copy of this job'
-          actions.appendChild(actionBtn(failed ? 'Retry' : 'Clone', resendTitle, (e) => {
-            if (e.detail > 1) return
-            void retryJob(j)
-          }))
+          const unsettled = j.status === 'unknown' || j.status === 'dispatching'
+          if (!unsettled) {
+            const resendTitle = failed ? 'Re-dispatch with the same mode, target, agent, model and prompt' : 'Dispatch a fresh copy of this job'
+            actions.appendChild(actionBtn(failed ? 'Retry' : 'Clone', resendTitle, (e) => {
+              if (e.detail > 1) return
+              void retryJob(j)
+            }))
+          }
           actions.appendChild(actionBtn('Edit', 'Load this job back into the composer', () => editJob(j)))
-          if (!failed) {
+          if (!unsettled && !failed) {
             actions.appendChild(actionBtn('Follow-up', 'Send another message to this job', () => {
               followupFor = followupFor === j.id ? null : j.id
               renderJobs()
@@ -1188,6 +1199,7 @@
             inp.type = 'text'
             inp.placeholder = 'Follow-up message…'
             inp.value = followupDraft[j.id] || ''
+            inp.disabled = pendingFollowups.has(j.id)
             inp.addEventListener('input', () => { followupDraft[j.id] = inp.value })
             inp.addEventListener('keydown', (e) => {
               if (e.key === 'Enter' && !e.isComposing) {
@@ -1199,6 +1211,7 @@
             send.type = 'button'
             send.className = 'btnSec xsBtn'
             send.textContent = 'Send'
+            send.disabled = inp.disabled
             send.addEventListener('click', () => { void sendFollowup(j, inp.value) })
             box.append(inp, send)
             row.appendChild(box)

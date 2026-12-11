@@ -75,8 +75,8 @@ async function mountPanel(t: TestContext, currentWorkspaceId: string | null = cu
       'agent models': { models: [] },
       'agent show': { places: [{ workspace: bot.name }] },
       'agent send': { requestId: 'fixture-message' },
-      'agent launch': {},
-      'worktree create': { worktreeId: 'fixture-new-worktree' },
+      'agent launch': { outcome: { kind: 'terminal', handle: 'term_fixture' } },
+      'worktree create': { worktreeId: 'fixture-new-worktree', agentTerminalHandle: 'term_fixture' },
       'terminal list': { terminals: [] }
     }
     const command = args.slice(0, 2).join(' ')
@@ -271,7 +271,7 @@ test('a normalized collision in Auto stays offline and a clicked bot uses its ex
   assert.deepEqual(panel.sends, [{ mode: 'bot', botId: bot.id, prompt: 'say  hello' }])
   // Another bot has this ID as its display name; the actual worker must still send to the fixture Home.
   assert.deepEqual(panel.cli.filter((args) => args[0] === 'agent' && args[1] === 'send'), [
-    ['agent', 'send', 'orca_session_id:' + botSession, 'say  hello', '--json']
+    ['agent', 'send', 'orca_session_id:' + botSession, '--text=say  hello', '--json']
   ])
 })
 

@@ -30,7 +30,7 @@ function useEnv(t: TestContext, key: string, value: string) {
   })
 }
 
-function fakeCli(t: TestContext, beforeReply?: (command: string) => Promise<void> | undefined) {
+function fakeCli(t: TestContext, beforeReply?: (command: string) => Promise<void> | undefined, overrides?: Record<string, unknown>) {
   // An unexpected path must never fall back to the installed Orca CLI or a provider.
   useEnv(t, 'ORCA_CLI_COMMAND', './dispatcher-test-cli-is-mocked')
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected provider call') })
@@ -42,9 +42,10 @@ function fakeCli(t: TestContext, beforeReply?: (command: string) => Promise<void
     'project list': { projects: [{ id: projectId, displayName: 'Fixture' }] },
     'repo list': { repos: [] },
     'worktree list': { worktrees: [] },
-    'worktree create': { worktree: { id: 'fixture-worktree' } },
-    'agent launch': { worktreeId: 'global-floating-terminal' },
-    'terminal list': { terminals: [] }
+    'worktree create': { worktree: { id: 'fixture-worktree' }, agentTerminalHandle: 'term_fixture' },
+    'agent launch': { worktreeId: 'global-floating-terminal', outcome: { kind: 'terminal', handle: 'term_fixture' } },
+    'terminal list': { terminals: [] },
+    ...overrides
   }
   const exec = t.mock.method(childProcess, 'execFile', (
     _file: string, args: string[], _options: object, callback: (err: null, stdout: string, stderr: string) => void
@@ -151,6 +152,51 @@ test('the worker only accepts after storage commits and releases an unsuccessful
   assert.equal(cli.actions().length, 1)
   assert.equal((await worker.request('jobs.get')).jobs.length, 1)
   await turn()
+})
+
+test('an uncertain launch is shown distinctly and offers no re-dispatch action', async (t) => {
+  const cli = fakeCli(t, undefined, { 'agent launch': {} })
+  const worker = await mountWorker(main, { host: mockHost({}) })
+  t.after(() => worker.deactivate())
+  const panel = await mountPanel(worker)
+
+  panel.type(input.prompt)
+  panel.enter()
+  await turn()
+  panel.deliverPosts()
+  const [row] = panel.element('jobsList').children
+  assert.equal(row.children[0].children[1].children[0].children[0].textContent, 'delivery unknown')
+  assert.deepEqual(row.children[1].children.map((button) => button.textContent), ['Edit', 'Delete'])
+  assert.equal(panel.submissions().length, 1)
+  assert.equal(cli.actions().length, 1)
+})
+
+test('follow-up click and Enter share one send and show unknown delivery after a malformed reply', async (t) => {
+  const reply = gate()
+  const cli = fakeCli(t, (name) => name === 'agent send' ? reply.wait : undefined, { 'agent send': {} })
+  const job: DispatchJob = {
+    id: 'fixture-job', name: 'fixture-job', ...input, status: 'dispatched', createdAt: '2026-01-01T00:00:00.000Z',
+    projectName: null, botName: null, agent: agentId, modelLabel: null, effort: null, note: null, error: null,
+    worktreeId: 'global-floating-terminal', surface: 'structured',
+    handle: 'orca_session_id:11111111-1111-4111-8111-111111111111'
+  }
+  const worker = await mountWorker(main, { host: mockHost({ storage: { jobs: [job] } }) })
+  t.after(() => worker.deactivate())
+  const panel = await mountPanel(worker)
+  panel.rowAction('Follow-up').emit('click')
+  const [draft, send] = panel.element('jobsList').children[0].children[2].children
+  draft.value = 'Keep investigating'
+  draft.emit('input')
+  send.emit('click')
+  draft.emit('keydown', { key: 'Enter' })
+  await turn()
+  assert.equal(cli.calls.filter(([group, command]) => group === 'agent' && command === 'send').length, 1)
+
+  reply.open()
+  await turn()
+  assert.match(panel.element('errorBox').textContent, /Delivery unknown/)
+  assert.equal(panel.element('jobsList').children[0].children[2].children[0].value, draft.value)
+  assert.equal(panel.requests.filter(({ name }) => name === 'job.followup').length, 1)
 })
 
 test('double Enter during classification uses one project submission and preserves a newer draft', async (t) => {

@@ -45,7 +45,7 @@ async function fixture(t: TestContext, jobs: DispatchJob[] = []) {
   const calls = mockOrcaCli(t, {
     'agent installed': { agents: [agent] },
     'agent models': { models: [] },
-    'agent launch': { worktreeId: 'global-floating-terminal' },
+    'agent launch': { worktreeId: 'global-floating-terminal', outcome: { kind: 'terminal', handle: 'term_fixture' } },
     'project list': { projects: [] },
     'repo list': { repos: [] },
     'bot list': { bots: [] },
