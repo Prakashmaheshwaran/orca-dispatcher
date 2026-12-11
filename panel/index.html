@@ -493,7 +493,7 @@
       // Per-target (agent, model, effort) defaults, persisted in od.selection.
       let perTargetConfig = {}
       // Existing-worktree targeting.
-      let worktrees = [], currentWorkspaceId = null, worktreesLoadedAt = 0
+      let worktreeCatalog = null
       let worktreeMode = 'new', existingWorktreeId = ''
       // Bot project context is opt-in (bug fix: never leak a project silently).
       let attachProjectContext = false, attachProjectId = ''
@@ -708,46 +708,58 @@
         renderBotContext(s)
         syncDispatchBtn()
       }
-      function projectWorktrees() {
-        const pid = sel.projectId
-        if (!pid) return []
-        return worktrees.filter((w) => !w.projectId || w.projectId === pid)
+      function projectWorktrees(projectId) {
+        if (!projectId || worktreeCatalog?.status !== 'loaded') return []
+        return worktreeCatalog.worktrees.filter((w) => w.projectId === projectId)
       }
-      async function loadWorktrees(force) {
-        if (!force && worktrees.length && Date.now() - worktreesLoadedAt < 60000) {
-          renderWorktreeRow()
-          return
-        }
-        try {
-          const out = await orca.plugin.request('worktrees.get')
-          worktrees = out.worktrees || []
-          currentWorkspaceId = out.currentWorkspaceId || null
-          worktreesLoadedAt = Date.now()
-        } catch {}
+      function selectedWorktree(projectId) {
+        return projectWorktrees(projectId).find((w) => w.id === existingWorktreeId)
+      }
+      async function loadWorktrees(force = false) {
+        if (!force && (worktreeCatalog?.status === 'loading' ||
+          (worktreeCatalog?.status === 'loaded' && Date.now() - worktreeCatalog.loadedAt < 60000))) return
+        const loading = { status: 'loading' }
+        worktreeCatalog = loading
         renderWorktreeRow()
+        syncDispatchBtn()
+
+        let catalog = { status: 'failed' }
+        try {
+          const { worktrees, currentWorkspaceId } = await orca.plugin.request('worktrees.get')
+          catalog = { status: 'loaded', worktrees: worktrees || [], currentWorkspaceId, loadedAt: Date.now() }
+        } catch {}
+        // A refresh or Edit may have started a newer discovery.
+        if (worktreeCatalog !== loading) return
+        worktreeCatalog = catalog
+        renderWorktreeRow()
+        syncDispatchBtn()
       }
       function renderWorktreePicker() {
         const select = $('wtSelect')
+        const list = projectWorktrees(sel.projectId)
+        const selected = list.some((w) => w.id === existingWorktreeId)
+        const currentWorkspaceId = worktreeCatalog?.currentWorkspaceId
         select.replaceChildren()
-        const list = projectWorktrees()
-        if (!list.length) {
+        if (!selected) {
           const op = document.createElement('option')
           op.value = ''
-          op.textContent = worktreesLoadedAt ? 'No worktrees found in this project' : 'Loading worktrees…'
+          op.disabled = true
+          if (!worktreeCatalog || worktreeCatalog.status === 'loading') op.textContent = 'Loading worktrees…'
+          else if (worktreeCatalog.status === 'failed') op.textContent = 'Could not load worktrees — refresh to retry'
+          else if (existingWorktreeId) op.textContent = 'Selected worktree unavailable in this project'
+          else if (!list.length) op.textContent = 'No worktrees found in this project'
+          else op.textContent = 'Choose an existing worktree'
           select.appendChild(op)
-          if (worktreesLoadedAt) existingWorktreeId = ''
-        } else {
-          if (!list.some((w) => w.id === existingWorktreeId)) existingWorktreeId = list[0].id
-          list.forEach((w) => {
-            const op = document.createElement('option')
-            op.value = w.id
-            op.textContent = w.name + (w.branch && w.branch !== w.name ? ' · ' + w.branch : '') + (w.id === currentWorkspaceId ? ' · current' : '')
-            select.appendChild(op)
-          })
-          select.value = existingWorktreeId
         }
-        const cur = currentWorkspaceId ? list.find((w) => w.id === currentWorkspaceId) : null
-        $('wtCurrentBtn').hidden = !cur
+        list.forEach((w) => {
+          const op = document.createElement('option')
+          op.value = w.id
+          op.textContent = w.name + (w.branch && w.branch !== w.name ? ' · ' + w.branch : '') + (w.id === currentWorkspaceId ? ' · current' : '')
+          select.appendChild(op)
+        })
+        select.value = selected ? existingWorktreeId : ''
+        select.disabled = !list.length
+        $('wtCurrentBtn').hidden = !list.some((w) => w.id === currentWorkspaceId)
       }
       function renderWorktreeRow() {
         const row = $('worktreeRow')
@@ -757,10 +769,15 @@
         $('wtNewBtn').classList.toggle('active', worktreeMode !== 'existing')
         $('wtExistingBtn').classList.toggle('active', worktreeMode === 'existing')
         $('wtPickerRow').style.display = worktreeMode === 'existing' ? '' : 'none'
-        if (worktreeMode === 'existing') {
-          if (!worktreesLoadedAt) void loadWorktrees(true)
-          renderWorktreePicker()
-        }
+        if (worktreeMode === 'existing') renderWorktreePicker()
+      }
+      function chooseWorktree(id) {
+        if (!projectWorktrees(sel.projectId).some((w) => w.id === id)) return
+        existingWorktreeId = id
+        setError('')
+        saveSel()
+        renderWorktreeRow()
+        syncDispatchBtn()
       }
       function renderBotContext(s) {
         const show = routeMode === 'manual' && s && s.type === 'bot'
@@ -1016,7 +1033,6 @@
           : []
         attachments = restoring.slice()
         setError('')
-        setRouteMode('manual')
         if (j.mode === 'bot') sel = { ...sel, mode: 'bot', botId: j.botId || sel.botId }
         else if (j.mode === 'floating') sel = { ...sel, mode: 'floating' }
         else sel = { ...sel, mode: 'worktree', projectId: j.projectId || sel.projectId }
@@ -1029,14 +1045,13 @@
         effort = j.effort || 'default'
         mentionSelection = null
         $('prompt').value = j.prompt || ''
+        if (j.mode === 'worktree' && worktreeMode === 'existing') void loadWorktrees(true)
+        setRouteMode('manual')
         syncMention()
-        saveSel()
-        renderTarget()
         renderAgents()
         renderModels()
         renderAttChips()
         if (restoring.length) void restoreJobAttachments(j.id, restoring)
-        if (j.mode === 'worktree' && worktreeMode === 'existing') void loadWorktrees(true)
         $('prompt').focus()
       }
       function renderJobs() {
@@ -1158,9 +1173,12 @@
         return attachments.every((att) => att.state === 'ready')
       }
       function syncDispatchBtn() {
+        const target = selectedTarget()
+        const needsCheckout = target?.type === 'project' && worktreeMode === 'existing'
+        const manualReady = target && (!needsCheckout || selectedWorktree(target.project.id))
         const ready = mention
           ? mention.target && mention.prompt.trim()
-          : (routeMode === 'auto' || selectedTarget()) && $('prompt').value.trim()
+          : (routeMode === 'auto' || manualReady) && $('prompt').value.trim()
         $('dispatchBtn').disabled = activeSubmissionId !== null || !ready || !attachmentsReady()
       }
       async function runSubmission(submit) {
@@ -1833,7 +1851,7 @@
               }
               effMode = 'worktree'
               existingWid = row.id
-              if (row.projectId) effProjectId = row.projectId
+              effProjectId = row.projectId
             }
           } else if (auto) {
             const hasAttachments = submittedAttachments.length > 0
@@ -1852,11 +1870,9 @@
             return
           }
           if (!explicit && !auto && effMode === 'worktree' && worktreeMode === 'existing') {
-            if (!projectWorktrees().some((w) => w.id === existingWorktreeId)) {
-              setError('Pick an existing worktree, or switch back to New worktree.')
-              return
-            }
-            existingWid = existingWorktreeId
+            const row = selectedWorktree(effProjectId)
+            if (!row) return
+            existingWid = row.id
           }
           // Only a deliberate target choice should teach the classifier.
           if (!auto && !explicit && lastClassification && lastClassification.text === rawText && lastClassification.value) {
@@ -1889,7 +1905,8 @@
           removeAttachments(submittedAttachments)
         })
       }
-      async function loadAll() {
+      async function loadAll(refreshWorktrees = false) {
+        void loadWorktrees(refreshWorktrees)
         try {
           const [t, a, j] = await Promise.all([
             orca.plugin.request('targets.get'),
@@ -1902,7 +1919,6 @@
           jobs = j.jobs || []
           // Resolve the project before rendering the picker or using it for dispatch.
           const projectId = (projects.find((p) => p.id === sel.projectId) || projects[0])?.id || ''
-          if (projectId !== sel.projectId) existingWorktreeId = ''
           sel.projectId = projectId
           if (!selectedTarget() && projectId) sel.mode = 'worktree'
           if (!agents.some((x) => x.id === agentId)) {
@@ -1916,7 +1932,6 @@
           renderBrowse()
           renderJobs()
           await loadModels(agentId)
-          void loadWorktrees(false)
         } catch (e) {
           setError(e && e.message ? e.message : String(e))
           renderTarget()
@@ -1925,7 +1940,7 @@
       function bind() {
         $('prevBtn').addEventListener('click', () => cycleTarget(-1))
         $('nextBtn').addEventListener('click', () => cycleTarget(1))
-        $('refreshBtn').addEventListener('click', () => { void loadAll() })
+        $('refreshBtn').addEventListener('click', () => { void loadAll(true) })
         $('targetBtn').addEventListener('click', (e) => {
           e.stopPropagation()
           renderBrowse()
@@ -2039,27 +2054,17 @@
           existingWorktreeId = ''
           saveSel()
           renderWorktreeRow()
+          syncDispatchBtn()
         })
         $('wtExistingBtn').addEventListener('click', () => {
           worktreeMode = 'existing'
           saveSel()
           renderWorktreeRow()
-          void loadWorktrees(false)
-        })
-        $('wtSelect').addEventListener('change', (e) => {
-          existingWorktreeId = e.target.value || ''
-          saveSel()
           syncDispatchBtn()
+          void loadWorktrees()
         })
-        $('wtCurrentBtn').addEventListener('click', () => {
-          if (!currentWorkspaceId) return
-          existingWorktreeId = currentWorkspaceId
-          const row = worktrees.find((w) => w.id === currentWorkspaceId)
-          if (row && row.projectId) sel = { ...sel, projectId: row.projectId }
-          saveSel()
-          renderTarget()
-          syncDispatchBtn()
-        })
+        $('wtSelect').addEventListener('change', (e) => chooseWorktree(e.target.value))
+        $('wtCurrentBtn').addEventListener('click', () => chooseWorktree(worktreeCatalog?.currentWorkspaceId))
         // Bot project context is opt-in.
         $('attachCtxChk').addEventListener('change', (e) => {
           attachProjectContext = !!e.target.checked

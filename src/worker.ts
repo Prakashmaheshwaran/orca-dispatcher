@@ -933,16 +933,11 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
   }
   const existingWid = mode === 'worktree' && typeof input.worktreeId === 'string' ? input.worktreeId.trim() : ''
   if (existingWid) {
-    let known: WorktreeT[] | null = null
-    try {
-      known = await listWorktreeRows(orca)
-    } catch {}
-    if (known && known.length) {
-      const row = known.find((w) => w.id === existingWid)
-      if (!row) throw new Error('unknown worktree: ' + existingWid)
-      if (row.projectId && input.projectId && row.projectId !== input.projectId) {
-        throw new Error('worktree ' + existingWid + ' is not in project ' + input.projectId)
-      }
+    const known = await listWorktreeRows(orca)
+    const row = known.find((w) => w.id === existingWid)
+    if (!row) throw new Error('unknown worktree: ' + existingWid)
+    if (row.projectId !== input.projectId) {
+      throw new Error('worktree ' + existingWid + ' is not in project ' + input.projectId)
     }
   }
 
