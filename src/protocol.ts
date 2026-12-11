@@ -108,6 +108,8 @@ export type RoutingSection = 'router' | 'cleanup'
 export type RoutingKeySource = 'saved in plugin' | 'environment'
 export type AddressEdit = { prefix: string; replacement: string }
 export type RoutingConfigSummary = {
+  /** The saved choice (or inherit); provider is the effective classifier. */
+  providerPreference: string
   provider: string
   model: string
   baseUrl: string
@@ -132,6 +134,8 @@ export type RoutingConfigInput = {
   threshold?: number
   timeoutSec?: number
   apiKey?: string | null
+  /** The recipient shown by the panel before saving a classifier key. */
+  apiKeyRecipient?: { provider: string; baseUrl: string }
   cleanupProvider?: string
   cleanupModel?: string
   cleanupBaseUrl?: string

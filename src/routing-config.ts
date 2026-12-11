@@ -9,6 +9,7 @@ const PROVIDERS: Record<string, { base: string; envKey?: string }> = {
   ollama: { base: 'http://127.0.0.1:11434/v1' }
 }
 const JEV_MODEL = 'jev-1.14.0'
+const INHERIT_PROVIDER = 'inherit'
 const SECTIONS = {
   router: { label: 'classifier', env: 'ORCA_ROUTER', defaultProvider: 'jev', providers: ['jev', 'openai', 'openrouter', 'ollama', 'off'] },
   cleanup: { label: 'cleanup', env: 'ORCA_CLEANUP', defaultProvider: 'off', providers: ['openai', 'openrouter', 'ollama', 'off'] }
@@ -16,6 +17,7 @@ const SECTIONS = {
 type Settings = Record<string, JsonValue>
 type Recipient = { provider: string; endpoint: string | null }
 export type ModelConfig = Recipient & {
+  providerPreference: string
   model: string
   baseUrl: string
   key: string
@@ -45,7 +47,9 @@ function targetConfig(settings: Settings, section: RoutingSection) {
   const envProvider = text(process.env[env + '_PROVIDER']).toLowerCase()
   const fallbackProvider = envProvider || defaultProvider
   const selected = text(settings[section + 'Provider']).toLowerCase()
-  const provider = providers.includes(selected) ? selected : providers.includes(fallbackProvider) ? fallbackProvider : 'off'
+  const providerPreference = providers.includes(selected) ? selected : INHERIT_PROVIDER
+  const inheritedProvider = providers.includes(fallbackProvider) ? fallbackProvider : 'off'
+  const provider = providerPreference === INHERIT_PROVIDER ? inheritedProvider : providerPreference
   const envBaseUrl = text(process.env[env + '_BASE_URL'])
   const savedBaseUrl = settings[section + 'BaseUrl']
   let baseUrl = typeof savedBaseUrl === 'string' ? savedBaseUrl.trim() : provider === fallbackProvider ? envBaseUrl : ''
@@ -56,7 +60,7 @@ function targetConfig(settings: Settings, section: RoutingSection) {
     model = ''
     if (baseUrl === PROVIDERS.jev.base) baseUrl = ''
   }
-  return { provider, model, baseUrl, endpoint: endpointFor(provider, baseUrl) }
+  return { providerPreference, provider, model, baseUrl, endpoint: endpointFor(provider, baseUrl) }
 }
 
 function envKeyFor(target: Recipient, section: RoutingSection): string {
@@ -108,6 +112,7 @@ export async function loadRoutingConfig(orca: OrcaWorkerApi) {
     modelConfig(orca, settings, 'router'),
     modelConfig(orca, settings, 'cleanup')
   ])
+  // These manifest entries have no defaults: any numbers returned by the host were saved.
   const threshold = typeof settings.routerMinConfidence === 'number' ? settings.routerMinConfidence : Number.parseFloat(process.env.ORCA_ROUTER_MIN_CONFIDENCE || '')
   const timeout = typeof settings.routerTimeoutSec === 'number' ? settings.routerTimeoutSec : Number.parseFloat(process.env.ORCA_ROUTER_TIMEOUT_SEC || '')
   return { router, cleanup, threshold: numberWithin(threshold, 0, 1, 0.6), timeoutMs: numberWithin(timeout, 0.5, 10, 2.5) * 1000 }
@@ -116,6 +121,7 @@ export async function loadRoutingConfig(orca: OrcaWorkerApi) {
 export async function routingSummary(orca: OrcaWorkerApi): Promise<RoutingConfigSummary> {
   const { router, cleanup, threshold, timeoutMs } = await loadRoutingConfig(orca)
   return {
+    providerPreference: router.providerPreference,
     provider: router.provider,
     model: router.model,
     baseUrl: router.baseUrl,
@@ -162,7 +168,8 @@ export async function saveRoutingConfig(orca: OrcaWorkerApi, input: RoutingConfi
   for (const { section, provider, model, baseUrl, apiKey } of edits) {
     const { providers, label } = SECTIONS[section]
     if (provider !== undefined) {
-      if (!providers.includes(provider)) throw new Error(`Unknown ${label} provider.`)
+      const inheritRouter = section === 'router' && provider === INHERIT_PROVIDER
+      if (!inheritRouter && !providers.includes(provider)) throw new Error(`Unknown ${label} provider.`)
       patch[section + 'Provider'] = provider
     }
     if (model !== undefined) patch[section + 'Model'] = String(model).slice(0, 120)
@@ -176,6 +183,11 @@ export async function saveRoutingConfig(orca: OrcaWorkerApi, input: RoutingConfi
       const specifiedEndpoint = endpointFor(target.provider, baseUrl === undefined ? target.baseUrl : String(baseUrl).trim())
       if (!specifiedEndpoint) throw new Error(`Enter a valid HTTP(S) base URL for ${label}, without credentials, query, or fragment.`)
       if (specifiedEndpoint !== target.endpoint) throw new Error(`Choose a model for the selected ${label} provider before saving this base URL.`)
+    }
+    const expected = section === 'router' ? input.apiKeyRecipient : undefined
+    if (key && expected && (target.provider !== expected.provider ||
+      target.endpoint !== endpointFor(expected.provider, text(expected.baseUrl)))) {
+      throw new Error('The classifier provider or base URL changed. Reload settings before saving the key.')
     }
     if (key || key === null) {
       keys.push({ section, target: target.provider === 'off' ? targetConfig(settings, section) : target, key })

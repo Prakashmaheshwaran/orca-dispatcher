@@ -12,13 +12,23 @@ class Element {
   textContent = ''
   disabled = false
   hidden = false
+  checked = false
   children: Element[] = []
-  readonly classList = { add() {}, remove() {}, toggle() {} }
+  private readonly classes = new Set<string>()
+  readonly classList = {
+    add: (name: string) => this.classes.add(name),
+    remove: (name: string) => this.classes.delete(name),
+    contains: (name: string) => this.classes.has(name),
+    toggle: (name: string, on = !this.classes.has(name)) => on ? this.classes.add(name) : this.classes.delete(name)
+  }
   readonly style = {}
   private readonly listeners = new Map<string, ((event: PanelEvent) => void)[]>()
 
+  constructor(readonly dataset: { value?: string } = {}) {}
+
   setAttribute() {}
   focus() {}
+  closest(selector: string) { return selector === '.segOpt' && this.dataset.value ? this : null }
   appendChild(child: Element) { this.children.push(child) }
   append(...children: Element[]) { this.children.push(...children) }
   replaceChildren(...children: Element[]) { this.children = children }
@@ -38,14 +48,25 @@ export async function mountPanel(worker: TestWorker, hooks?: {
   beforeRequest?: (name: string) => Promise<void>
   afterRequest?: (name: string) => Promise<void>
 }) {
+  const html = await readFile(new URL('../../panel/index.html', import.meta.url), 'utf-8')
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1]
+  assert.ok(script)
   const elements = new Map<string, Element>()
   function element(id: string) {
     if (!elements.has(id)) elements.set(id, new Element())
     return elements.get(id)!
   }
+  const providerSegments = new Map(['routerProviderSeg', 'cleanupProviderSeg'].map((id) => {
+    const markup = html.match(new RegExp(`id="${id}"[^>]*>([\\s\\S]*?)</div>`))?.[1]
+    assert.ok(markup)
+    const buttons = Array.from(markup.matchAll(/data-value="([^"]+)"/g), ([, value]) => new Element({ value }))
+    return [id, buttons]
+  }))
+  const routingInputs = Array.from(html.matchAll(/<input id="((?:router|cleanup)\w+Input)"/g), ([, id]) => element(id))
   const requests: { name: string; input: unknown }[] = []
   const pending: Promise<unknown>[] = []
   const listeners = new Map<string, (payload: unknown) => void>()
+  let settingsChanged: ((change: { key: string }) => void) | undefined
   const storage = new Map<string, unknown>([['od.selection', { mode: 'floating' }]])
   const timers = new Map<number, () => void>()
   let timerId = 0
@@ -60,8 +81,16 @@ export async function mountPanel(worker: TestWorker, hooks?: {
       createElement: () => new Element(),
       createTextNode: (textContent: string) => Object.assign(new Element(), { textContent }),
       addEventListener() {},
-      querySelector: () => null,
-      querySelectorAll: () => []
+      querySelector(selector: string) {
+        const match = /^#(\w+) \.segOpt\.active$/.exec(selector)
+        return match ? providerSegments.get(match[1])?.find((button) => button.classList.contains('active')) : null
+      },
+      querySelectorAll(selector: string) {
+        const match = /^#(\w+) \.segOpt$/.exec(selector)
+        if (match) return providerSegments.get(match[1]) || []
+        if (selector.startsWith('#classifierDetails input')) return routingInputs
+        return []
+      }
     },
     crypto: webcrypto,
     btoa,
@@ -87,22 +116,28 @@ export async function mountPanel(worker: TestWorker, hooks?: {
           return response
         }
       },
-      settings: { onDidChange() {} },
+      settings: {
+        onDidChange(listener: (change: { key: string }) => void) { settingsChanged = listener }
+      },
       storage: {
         get: async (key: string) => storage.get(key),
         set: async (key: string, value: unknown) => storage.set(key, value)
       }
     }
   })
-  const html = await readFile(new URL('../../panel/index.html', import.meta.url), 'utf-8')
-  const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1]
-  assert.ok(script)
   await runInContext(script, context)
 
   const prompt = element('prompt')
   const dispatch = element('dispatchBtn')
   return {
     element, prompt, dispatch, requests, deliverPosts,
+    chooseProvider(section: 'router' | 'cleanup', provider: string) {
+      const id = section + 'ProviderSeg'
+      const button = providerSegments.get(id)?.find((button) => button.dataset.value === provider)
+      assert.ok(button, 'Missing provider: ' + provider)
+      element(id).emit('click', { target: button })
+    },
+    settingsChanged(key: string) { settingsChanged?.({ key }) },
     type(text: string) { prompt.value = text; prompt.emit('input') },
     enter() { prompt.emit('keydown', { key: 'Enter' }) },
     runTimers() {

@@ -103,7 +103,12 @@ suggests its target — project, bot, or floating window — in a chip above
 the composer. Dispatch follows the chip. Manual cycling/picking always
 overrides and teaches it via logged corrections kept in plugin storage.
 
-Environment variables still work as a fallback (UI settings win).
+The classifier starts on **Use environment**. A provider chosen in
+the panel or Orca Settings overrides `ORCA_ROUTER_PROVIDER`. Choose
+**Use environment** again to restore the fallback. Saved router settings
+carry over on upgrade. Clear individual model, confidence, or timeout
+values in Orca Settings to use their environment fallback again.
+
 `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `OPENROUTER_API_KEY`
 apply only to their provider's default base URL. To use an
 `ORCA_ROUTER_API_KEY` or `ORCA_CLEANUP_API_KEY`, explicitly set the

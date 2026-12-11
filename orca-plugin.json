@@ -51,18 +51,17 @@
       {
         "key": "routerProvider",
         "title": "Classifier provider",
-        "description": "Who routes your tasks: Jev (routing only) or an LLM provider (routing + generative prompt cleanup). The API key is set separately in the panel's Classifier section (stored encrypted).",
+        "description": "Use environment follows ORCA_ROUTER_PROVIDER (Jev when unset). Off disables classification. Set the API key in the Dispatcher panel.",
         "type": "string",
-        "default": "jev",
-        "enum": ["jev", "openai", "openrouter", "ollama", "off"],
-        "enumLabels": ["Jev (TypeSafe)", "OpenAI", "OpenRouter", "Ollama (local)", "Off"]
+        "default": "inherit",
+        "enum": ["inherit", "jev", "openai", "openrouter", "ollama", "off"],
+        "enumLabels": ["Use environment", "Jev (TypeSafe)", "OpenAI", "OpenRouter", "Ollama (local)", "Off"]
       },
       {
         "key": "routerModel",
         "title": "Classifier model",
         "type": "string",
-        "default": "jev-1.14.0",
-        "placeholder": "jev-1.14.0"
+        "placeholder": "Environment or provider default"
       },
       {
         "key": "routerBaseUrl",
@@ -74,7 +73,7 @@
         "key": "routerMinConfidence",
         "title": "Min confidence to auto-route (0–1)",
         "type": "number",
-        "default": 0.6,
+        "placeholder": "Environment (default: 0.6)",
         "minimum": 0,
         "maximum": 1
       },
@@ -82,7 +81,7 @@
         "key": "routerTimeoutSec",
         "title": "Classifier timeout (seconds)",
         "type": "number",
-        "default": 2.5,
+        "placeholder": "Environment (default: 2.5)",
         "minimum": 0.5,
         "maximum": 10
       },
