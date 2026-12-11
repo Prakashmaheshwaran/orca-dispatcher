@@ -8,141 +8,10 @@ import { appendFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'n
 import { homedir, tmpdir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { AgentT, BotT, DispatchInput, DispatchJob, LiveStateT, ModelT, ProjectT, WorktreeT } from './protocol'
+import type { AgentT, BotT, DispatchInput, DispatchJob, LiveStateT, ModelT, ProjectT, RoutingConfigSummary, WorktreeT } from './protocol'
+import { clearRoutingKey, loadRoutingConfig, routingSummary, saveRoutingConfig, type ModelConfig } from './routing-config'
 
 type AnyRec = Record<string, any>
-
-type RouterConfig = {
-  provider: string
-  model: string
-  baseUrl: string
-  threshold: number
-  timeoutMs: number
-  key: string
-  keySource: string | null
-}
-
-const PROVIDER_DEFAULTS: Record<string, { base: string; model: string }> = {
-  jev: { base: 'https://api.typesafe.ai', model: 'jev-1.14.0' },
-  openai: { base: 'https://api.openai.com/v1', model: '' },
-  openrouter: { base: 'https://openrouter.ai/api/v1', model: '' },
-  ollama: { base: 'http://127.0.0.1:11434/v1', model: '' }
-}
-
-function envRouterKey(provider: string): string {
-  if (provider === 'jev') return (process.env.TYPESAFE_API_KEY || process.env.ORCA_ROUTER_API_KEY || '').trim()
-  if (provider === 'openai') return (process.env.OPENAI_API_KEY || process.env.ORCA_ROUTER_API_KEY || '').trim()
-  if (provider === 'openrouter') return (process.env.OPENROUTER_API_KEY || process.env.ORCA_ROUTER_API_KEY || '').trim()
-  if (provider === 'ollama') return (process.env.ORCA_ROUTER_API_KEY || 'ollama').trim()
-  return (process.env.ORCA_ROUTER_API_KEY || '').trim()
-}
-
-type CleanupConfig = {
-  provider: string
-  model: string
-  baseUrl: string
-  key: string
-  keySource: string | null
-}
-
-const CLEANUP_PROVIDERS = ['off', 'openai', 'openrouter', 'ollama']
-
-/** Optional second LLM that only rewrites the prompt (Jev can route but cannot generate). */
-async function cleanupConfig(orca: OrcaWorkerApi): Promise<CleanupConfig> {
-  let settings: Record<string, any> = {}
-  try {
-    const s = await orca.settings.get()
-    if (s && typeof s === 'object') settings = s as Record<string, any>
-  } catch {}
-  const fromSettings = typeof settings.cleanupProvider === 'string' ? settings.cleanupProvider.trim().toLowerCase() : ''
-  const provider = CLEANUP_PROVIDERS.includes(fromSettings)
-    ? fromSettings
-    : ((process.env.ORCA_CLEANUP_PROVIDER || 'off').trim().toLowerCase() || 'off')
-  const model =
-    (typeof settings.cleanupModel === 'string' && settings.cleanupModel.trim()) ||
-    (process.env.ORCA_CLEANUP_MODEL || '').trim() ||
-    ''
-  const baseUrl = (
-    (typeof settings.cleanupBaseUrl === 'string' && settings.cleanupBaseUrl.trim()) ||
-    (process.env.ORCA_CLEANUP_BASE_URL || '').trim()
-  ).replace(/\/+$/, '')
-  let secretKey = ''
-  try {
-    secretKey = (await orca.secrets.get('cleanupApiKey')) || ''
-  } catch {}
-  const envKey = (process.env.ORCA_CLEANUP_API_KEY || '').trim() || (provider !== 'off' ? envRouterKey(provider) : '')
-  return {
-    provider: CLEANUP_PROVIDERS.includes(provider) ? provider : 'off',
-    model,
-    baseUrl,
-    key: secretKey || envKey,
-    keySource: secretKey ? 'saved in plugin' : envKey ? 'environment' : null
-  }
-}
-
-/** UI settings (Settings page / panel) win over env vars, which win over defaults. */
-async function routerConfig(orca: OrcaWorkerApi): Promise<RouterConfig> {
-  let settings: Record<string, any> = {}
-  try {
-    const s = await orca.settings.get()
-    if (s && typeof s === 'object') settings = s as Record<string, any>
-  } catch {}
-  const allowed = ['jev', 'openai', 'openrouter', 'ollama', 'off']
-  const fromSettings = typeof settings.routerProvider === 'string' ? settings.routerProvider.trim().toLowerCase() : ''
-  const provider = allowed.includes(fromSettings)
-    ? fromSettings
-    : ((process.env.ORCA_ROUTER_PROVIDER || 'jev').trim().toLowerCase() || 'jev')
-  let model =
-    (typeof settings.routerModel === 'string' && settings.routerModel.trim()) ||
-    (process.env.ORCA_ROUTER_MODEL || '').trim() ||
-    PROVIDER_DEFAULTS[provider]?.model ||
-    ''
-  // Older panels pre-filled the Jev model/Base URL and saved them as settings;
-  // ignore those stale Jev defaults once a non-Jev provider is selected.
-  if (provider !== 'jev' && model === PROVIDER_DEFAULTS.jev.model) model = PROVIDER_DEFAULTS[provider]?.model || ''
-  let baseUrl = (
-    (typeof settings.routerBaseUrl === 'string' && settings.routerBaseUrl.trim()) ||
-    (process.env.ORCA_ROUTER_BASE_URL || '').trim()
-  )
-    .replace(/\/+$/, '')
-  if (provider !== 'jev' && baseUrl === PROVIDER_DEFAULTS.jev.base) baseUrl = ''
-  const thrRaw = typeof settings.routerMinConfidence === 'number' ? settings.routerMinConfidence : parseFloat(process.env.ORCA_ROUTER_MIN_CONFIDENCE || '0.6')
-  const threshold = Number.isFinite(thrRaw) ? Math.min(1, Math.max(0, thrRaw)) : 0.6
-  const toRaw = typeof settings.routerTimeoutSec === 'number' ? settings.routerTimeoutSec : parseFloat(process.env.ORCA_ROUTER_TIMEOUT_SEC || '2.5')
-  const timeoutMs = (Number.isFinite(toRaw) ? Math.min(10, Math.max(0.5, toRaw)) : 2.5) * 1000
-  let secretKey = ''
-  try {
-    secretKey = (await orca.secrets.get('routerApiKey')) || ''
-  } catch {}
-  const envKey = envRouterKey(provider)
-  return {
-    provider,
-    model,
-    baseUrl,
-    threshold,
-    timeoutMs,
-    key: secretKey || envKey,
-    keySource: secretKey ? 'saved in plugin' : envKey ? 'environment' : null
-  }
-}
-
-function routerSummary(cfg: RouterConfig, cleanup?: CleanupConfig) {
-  return {
-    provider: cfg.provider,
-    model: cfg.model,
-    // Override only ('' = provider default), so the panel never shows a stale filled-in URL.
-    baseUrl: cfg.baseUrl,
-    threshold: cfg.threshold,
-    timeoutSec: cfg.timeoutMs / 1000,
-    hasKey: !!cfg.key,
-    keySource: cfg.keySource,
-    cleanupProvider: cleanup?.provider || 'off',
-    cleanupModel: cleanup?.model || '',
-    cleanupBaseUrl: cleanup?.baseUrl || '',
-    cleanupHasKey: !!cleanup?.key,
-    cleanupKeySource: cleanup?.keySource || null
-  }
-}
 
 function orcaBin(): string {
   const env = (process.env.ORCA_CLI_COMMAND || '').trim()
@@ -1295,6 +1164,7 @@ async function deleteJobs(orca: OrcaWorkerApi, input: { id?: string; mode?: 'fai
 
 let routeCatalogCache: { ts: number; opts: { value: string; label: string; desc: string; icon: string | null }[] } = { ts: 0, opts: [] }
 const routeCache = new Map<string, { ts: number; out: any }>()
+let routeConfigVersion = 0
 
 async function loadRouteExamples(orca: OrcaWorkerApi): Promise<{ text: string; targetValue: string }[]> {
   try {
@@ -1411,32 +1281,34 @@ function cleanAddressing(text: string, target: { value: string; label: string })
 
 const CLEANUP_INSTRUCTIONS = 'Copy the task body verbatim, including punctuation and line breaks. Keep the original task if no explicit address is present. Examples: say hi to Mr Eggbot -> hi; ask Pocket Log to log my lunch -> log my lunch; dispatch a floating session to plan my day -> plan my day.'
 
-async function fetchJson(url: string, payload: unknown, headers: Record<string, string>, timeoutMs = 2500): Promise<any> {
+async function fetchJson(url: string, payload: unknown, key: string, timeoutMs = 2500): Promise<any> {
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), timeoutMs)
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (key) headers.Authorization = 'Bearer ' + key
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...headers },
+      headers,
       body: JSON.stringify(payload),
-      signal: ctl.signal
+      signal: ctl.signal,
+      redirect: 'error'
+    }).catch(() => {
+      throw new Error(ctl.signal.aborted ? 'Provider request timed out' : 'Provider request failed')
     })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok) throw new Error('HTTP ' + res.status + ': ' + String((data as any)?.error?.message || (data as any)?.error || '').slice(0, 200))
-    return data
+    // Provider error bodies can echo credentials from the request.
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+    return await res.json().catch(() => ({}))
   } finally {
     clearTimeout(timer)
   }
 }
 
-async function classifyJev(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi, cfg: RouterConfig): Promise<{ choice: string; confidence: number; model?: string; cleanedPrompt?: string } | null> {
-  const key = cfg.key
-  if (!key) throw new Error('missing API key for provider jev')
-  const base = cfg.baseUrl || PROVIDER_DEFAULTS.jev.base
+async function classifyJev(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi, cfg: ModelConfig, timeoutMs: number): Promise<{ choice: string; confidence: number; model?: string; cleanedPrompt?: string } | null> {
   const criteria: Record<string, string> = {}
   for (const o of opts) criteria[o.value] = (o.label + ' — ' + o.desc).slice(0, 300)
-  const data = await fetchJson(base + '/v1/systemone', {
-    model: cfg.model || 'jev-1.14.0',
+  const data = await fetchJson(cfg.endpoint + '/v1/systemone', {
+    model: cfg.model,
     state: await routeState(orca, text, hasAtt, opts),
     questions: {
       route: {
@@ -1445,20 +1317,16 @@ async function classifyJev(text: string, hasAtt: boolean, opts: { value: string;
         criteria
       }
     }
-  }, { Authorization: 'Bearer ' + key }, cfg.timeoutMs)
+  }, cfg.key, timeoutMs)
   const ans = (data?.answers || {}).route || {}
   if (!criteria[ans.choice]) throw new Error('invalid choice from provider')
   const conf = ans.confidence ?? (ans.probabilities || {})[ans.choice] ?? 0
-  return { choice: ans.choice, confidence: Number(conf), model: data.model || cfg.model }
+  const model = typeof data.model === 'string' && !data.model.includes(cfg.key) ? data.model : cfg.model
+  return { choice: ans.choice, confidence: Number(conf), model }
 }
 
-async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi, cfg: RouterConfig): Promise<{ choice: string; confidence: number; model?: string; cleanedPrompt?: string } | null> {
-  const provider = cfg.provider
-  const base = cfg.baseUrl || PROVIDER_DEFAULTS[provider]?.base || ''
-  const key = cfg.key
-  const model = cfg.model
-  if (!base || !model) throw new Error('missing model or base URL for provider ' + provider)
-  if (!key) throw new Error('missing API key for provider ' + provider)
+async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: string; label: string; desc: string }[], orca: OrcaWorkerApi, cfg: ModelConfig, timeoutMs: number): Promise<{ choice: string; confidence: number; model?: string; cleanedPrompt?: string } | null> {
+  const { endpoint, key, model } = cfg
   const values = opts.map((o) => o.value)
   const payload: AnyRec = {
     model,
@@ -1468,41 +1336,44 @@ async function classifyOpenAI(text: string, hasAtt: boolean, opts: { value: stri
     ],
     temperature: 0
   }
-  const headers = { Authorization: 'Bearer ' + key }
   let data: any
   try {
-    data = await fetchJson(base + '/chat/completions', { ...payload, response_format: { type: 'json_object' } }, headers, cfg.timeoutMs)
+    data = await fetchJson(endpoint + '/chat/completions', { ...payload, response_format: { type: 'json_object' } }, key, timeoutMs)
   } catch {
-    data = await fetchJson(base + '/chat/completions', payload, headers, cfg.timeoutMs)
+    data = await fetchJson(endpoint + '/chat/completions', payload, key, timeoutMs)
   }
   const content = dig(data, 'choices', 0, 'message', 'content')
   if (typeof content !== 'string') throw new Error('no completion content')
   const cleaned = content.trim().replace(/^```(?:json)?|```$/gm, '').trim()
-  const parsed = JSON.parse(cleaned)
+  let parsed: AnyRec
+  try {
+    parsed = JSON.parse(cleaned)
+  } catch {
+    throw new Error('Invalid completion JSON')
+  }
   if (!values.includes(parsed.target)) throw new Error('invalid choice from provider')
   const conf = parseFloat(parsed.confidence)
   const cp = typeof parsed.cleanedPrompt === 'string' ? parsed.cleanedPrompt : undefined
   return { choice: parsed.target, confidence: Number.isFinite(conf) ? Math.min(1, Math.max(0, conf)) : 0, model, cleanedPrompt: cp }
 }
 
-async function cleanupPromptLLM(text: string, targetLabel: string, ccfg: CleanupConfig, timeoutMs: number): Promise<string | null> {
+async function cleanupPromptLLM(text: string, targetLabel: string, ccfg: ModelConfig, timeoutMs: number): Promise<string | null> {
+  const { endpoint, key, model } = ccfg
+  if (!endpoint || !model || (!key && ccfg.provider !== 'ollama')) return null
   try {
-    const base = ccfg.baseUrl || PROVIDER_DEFAULTS[ccfg.provider]?.base || ''
-    if (!base || !ccfg.model || !ccfg.key) return null
     const payload: AnyRec = {
-      model: ccfg.model,
+      model,
       messages: [
         { role: 'system', content: 'Reply with JSON only: {"cleanedPrompt":"<original task or task with only explicit addressing of the chosen target removed>"}. ' + CLEANUP_INSTRUCTIONS },
         { role: 'user', content: 'Routed to: ' + targetLabel + '\nInstruction: ' + text }
       ],
       temperature: 0
     }
-    const headers = { Authorization: 'Bearer ' + ccfg.key }
     let data: any
     try {
-      data = await fetchJson(base + '/chat/completions', { ...payload, response_format: { type: 'json_object' } }, headers, timeoutMs)
+      data = await fetchJson(endpoint + '/chat/completions', { ...payload, response_format: { type: 'json_object' } }, key, timeoutMs)
     } catch {
-      data = await fetchJson(base + '/chat/completions', payload, headers, timeoutMs)
+      data = await fetchJson(endpoint + '/chat/completions', payload, key, timeoutMs)
     }
     const content = dig(data, 'choices', 0, 'message', 'content')
     if (typeof content !== 'string' || !content.trim()) return null
@@ -1519,25 +1390,34 @@ async function cleanupPromptLLM(text: string, targetLabel: string, ccfg: Cleanup
 }
 
 async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean): Promise<any> {
-  const cfg = await routerConfig(orca)
-  const cleanupCfg = await cleanupConfig(orca)
+  const version = routeConfigVersion
+  const { router: cfg, cleanup: cleanupCfg, threshold, timeoutMs } = await loadRoutingConfig(orca)
   const provider = cfg.provider
   const baseOut: any = { targetValue: null, suggestedValue: null, label: null, icon: null, confidence: 0, cleanedPrompt: text, provider }
   if (provider === 'off' || !text.trim()) {
     baseOut.reason = 'off'
     return baseOut
   }
+  if (!cfg.endpoint) return { ...baseOut, reason: 'unavailable', detail: 'Invalid classifier base URL' }
+  if (!cfg.key && provider !== 'ollama') {
+    return { ...baseOut, reason: 'unavailable', detail: 'Enter an API key for the selected classifier provider and base URL' }
+  }
+  if (!cfg.model) return { ...baseOut, reason: 'unavailable', detail: 'Missing classifier model' }
+
   const examples = await loadRouteExamples(orca)
-  const cacheKey = [provider, cfg.model, cleanupCfg.provider, cleanupCfg.model, cfg.threshold, text, String(hasAtt), examples.length].join('|')
+  const cacheKey = JSON.stringify([
+    provider, cfg.endpoint, cfg.keySource, cfg.model,
+    cleanupCfg.provider, cleanupCfg.endpoint, cleanupCfg.keySource, cleanupCfg.model,
+    threshold, text, hasAtt, examples.length
+  ])
   const hit = routeCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < 300000) return hit.out
   const opts = await routeCatalog()
   let result: { choice: string; confidence: number; model?: string; cleanedPrompt?: string } | null = null
   let err = ''
   try {
-    if (provider === 'jev') result = await classifyJev(text, hasAtt, opts, orca, cfg)
-    else if (['openai', 'openrouter', 'ollama'].includes(provider)) result = await classifyOpenAI(text, hasAtt, opts, orca, cfg)
-    else err = 'unknown provider ' + provider
+    if (provider === 'jev') result = await classifyJev(text, hasAtt, opts, orca, cfg, timeoutMs)
+    else result = await classifyOpenAI(text, hasAtt, opts, orca, cfg, timeoutMs)
   } catch (e: any) {
     err = String(e?.message || e)
   }
@@ -1550,13 +1430,13 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
   const conf = Math.round(result.confidence * 1000) / 1000
   // Jev only routes; an LLM router proposes cleanup in the same call.
   const proposed = provider === 'jev' && cleanupCfg.provider !== 'off'
-    ? await cleanupPromptLLM(text, opt?.label ?? result.choice, cleanupCfg, cfg.timeoutMs)
+    ? await cleanupPromptLLM(text, opt?.label ?? result.choice, cleanupCfg, timeoutMs)
     : result.cleanedPrompt
   const ruleCleaned = opt ? cleanAddressing(text, opt) : text
   // A provider can keep the original or propose exactly the verified removal.
   const cleanedPrompt = proposed === text || proposed === ruleCleaned ? proposed : ruleCleaned
   const out: any = {
-    targetValue: conf >= cfg.threshold ? result.choice : null,
+    targetValue: conf >= threshold ? result.choice : null,
     suggestedValue: result.choice,
     label: opt ? opt.label : result.choice,
     icon: opt ? opt.icon : null,
@@ -1565,8 +1445,8 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
     provider,
     model: result.model || cfg.model
   }
-  if (conf < cfg.threshold) out.reason = 'low_confidence'
-  routeCache.set(cacheKey, { ts: Date.now(), out })
+  if (conf < threshold) out.reason = 'low_confidence'
+  if (version === routeConfigVersion) routeCache.set(cacheKey, { ts: Date.now(), out })
   return out
 }
 
@@ -1576,6 +1456,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   statusBarKey = ''
   notifiedStates.clear()
   lastReconcileAt = 0
+  routeCache.clear()
+
+  // Each panel save computes its credential scope from one settings snapshot.
+  let configWrite = Promise.resolve()
+  function updateConfig(write: () => Promise<RoutingConfigSummary>) {
+    const update = configWrite.then(write).finally(() => {
+      ++routeConfigVersion
+      routeCache.clear()
+    })
+    configWrite = update.then(() => {}, () => {})
+    return update
+  }
 
   // Ctrl+E / Ctrl+Shift+E rotate the panel's target without opening it.
   orca.commands.register('dispatch.cycleNext', async () => {
@@ -1649,6 +1541,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('route.classify', async ({ text, hasAttachments }: { text: string; hasAttachments?: boolean }) => {
     const t = String(text || '').slice(0, 4000)
     if (t.trim().length < 3) return { targetValue: null, suggestedValue: null, confidence: 0, reason: 'too_short' }
+    await configWrite
     return classifyRoute(orca, t, !!hasAttachments)
   })
 
@@ -1666,39 +1559,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true }
   })
 
-  orca.panels.handle('router.config.get', async () => routerSummary(await routerConfig(orca), await cleanupConfig(orca)))
-
-  orca.panels.handle('router.config.set', async (input: any) => {
-    const allowed = ['jev', 'openai', 'openrouter', 'ollama', 'off']
-    if (input?.provider !== undefined) {
-      if (!allowed.includes(String(input.provider))) throw new Error('unknown provider: ' + input.provider)
-      await orca.settings.set('routerProvider', String(input.provider))
-    }
-    if (input?.model !== undefined) await orca.settings.set('routerModel', String(input.model).slice(0, 120))
-    if (input?.baseUrl !== undefined) await orca.settings.set('routerBaseUrl', String(input.baseUrl).slice(0, 300))
-    if (input?.cleanupProvider !== undefined) {
-      if (!CLEANUP_PROVIDERS.includes(String(input.cleanupProvider))) throw new Error('unknown cleanup provider: ' + input.cleanupProvider)
-      await orca.settings.set('cleanupProvider', String(input.cleanupProvider))
-    }
-    if (input?.cleanupModel !== undefined) await orca.settings.set('cleanupModel', String(input.cleanupModel).slice(0, 120))
-    if (input?.cleanupBaseUrl !== undefined) await orca.settings.set('cleanupBaseUrl', String(input.cleanupBaseUrl).slice(0, 300))
-    if (input?.threshold !== undefined) {
-      const n = parseFloat(input.threshold)
-      if (!Number.isFinite(n)) throw new Error('threshold must be a number')
-      await orca.settings.set('routerMinConfidence', Math.min(1, Math.max(0, n)))
-    }
-    if (input?.timeoutSec !== undefined) {
-      const n = parseFloat(input.timeoutSec)
-      if (!Number.isFinite(n)) throw new Error('timeoutSec must be a number')
-      await orca.settings.set('routerTimeoutSec', Math.min(10, Math.max(0.5, n)))
-    }
-    if (input?.apiKey === null) await orca.secrets.delete('routerApiKey')
-    else if (typeof input?.apiKey === 'string' && input.apiKey) await orca.secrets.set('routerApiKey', input.apiKey)
-    if (input?.cleanupApiKey === null) await orca.secrets.delete('cleanupApiKey')
-    else if (typeof input?.cleanupApiKey === 'string' && input.cleanupApiKey) await orca.secrets.set('cleanupApiKey', input.cleanupApiKey)
-    routeCache.clear()
-    return routerSummary(await routerConfig(orca), await cleanupConfig(orca))
+  orca.panels.handle('router.config.get', async () => {
+    await configWrite
+    return routingSummary(orca)
   })
+  orca.panels.handle('router.config.set', (input) => updateConfig(() => saveRoutingConfig(orca, input)))
+  orca.panels.handle('router.config.clearKey', (input) => updateConfig(() => clearRoutingKey(orca, input.section, input)))
 
   orca.panels.handle('workspace.open', async ({ worktreeId }: { worktreeId: string }) => openJob(orca, { worktreeId }))
 

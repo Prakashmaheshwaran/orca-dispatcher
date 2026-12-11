@@ -356,7 +356,7 @@
             <div class="cfgField">
               <span class="cfgLabel">API key</span>
               <div class="keyRow">
-                <input id="routerKeyInput" type="password" autocomplete="off" placeholder="Paste API key" />
+                <input id="routerKeyInput" type="password" autocomplete="new-password" aria-describedby="routerKeyState" placeholder="Paste API key" />
                 <button type="button" class="keyClear" id="routerClearKeyBtn" hidden>Clear</button>
               </div>
               <span class="cfgNote" id="routerKeyState"></span>
@@ -410,7 +410,7 @@
               <div class="cfgField">
                 <span class="cfgLabel">API key</span>
                 <div class="keyRow">
-                  <input id="cleanupKeyInput" type="password" autocomplete="off" placeholder="Paste API key" />
+                  <input id="cleanupKeyInput" type="password" autocomplete="new-password" aria-describedby="cleanupKeyState" placeholder="Paste API key" />
                   <button type="button" class="keyClear" id="cleanupClearKeyBtn" hidden>Clear</button>
                 </div>
                 <span class="cfgNote" id="cleanupKeyState"></span>
@@ -1414,12 +1414,11 @@
           modelNote: ''
         }
       }
-      const PROVIDER_BASES = { jev: 'https://api.typesafe.ai', openai: 'https://api.openai.com/v1', openrouter: 'https://openrouter.ai/api/v1', ollama: 'http://127.0.0.1:11434/v1' }
-      let lastCleanupProvider = 'openai'
-      let routerHasKey = false
-      let cleanupHasKey = false
-      const routerModelDrafts = {}
-      const cleanupModelDrafts = {}
+      let savedRoutingConfig = null
+      let routingBusy = false
+      let routingDirty = false
+      let routingRead = 0
+      const routingDrafts = { router: {}, cleanup: {} }
       function providerLabel(v) { return (ROUTER_META[v] || ROUTER_META.jev).label }
       function activeSegValue(id) {
         const b = document.querySelector('#' + id + ' .segOpt.active')
@@ -1432,180 +1431,207 @@
           b.setAttribute('aria-checked', String(on))
         })
       }
-      function routerProviderValue() { return activeSegValue('routerProviderSeg') || 'jev' }
-      function cleanupProviderValue() { return activeSegValue('cleanupProviderSeg') || lastCleanupProvider }
-      function switchRouterProvider(next) {
-        const prev = routerProviderValue()
-        if (prev) routerModelDrafts[prev] = $('routerModelInput').value.trim()
-        setSegValue('routerProviderSeg', next)
-        const meta = ROUTER_META[next] || ROUTER_META.jev
-        const draft = routerModelDrafts[next]
-        $('routerModelInput').value = next === 'off' ? '' : draft !== undefined ? draft : meta.model
+      function routingProvider(section) {
+        return activeSegValue(section + 'ProviderSeg') || (section === 'router' ? 'jev' : 'openai')
       }
-      function switchCleanupProvider(next) {
-        const prev = cleanupProviderValue()
-        if (prev) cleanupModelDrafts[prev] = $('cleanupModelInput').value.trim()
-        lastCleanupProvider = next
-        setSegValue('cleanupProviderSeg', next)
-        const meta = ROUTER_META[next] || ROUTER_META.openai
-        const draft = cleanupModelDrafts[next]
-        $('cleanupModelInput').value = draft !== undefined ? draft : meta.model
+      function routingFields(section) {
+        return {
+          model: $(section + 'ModelInput').value.trim(),
+          baseUrl: $(section + 'BaseInput').value.trim()
+        }
+      }
+      function setRoutingFields(section, provider, fields) {
+        setSegValue(section + 'ProviderSeg', provider)
+        $(section + 'ModelInput').value = fields.model
+        $(section + 'BaseInput').value = fields.baseUrl
+      }
+      function switchRoutingProvider(section, next) {
+        const prev = routingProvider(section)
+        if (prev === next) return
+        routingDrafts[section][prev] = routingFields(section)
+        setRoutingFields(section, next, routingDrafts[section][next] || { model: ROUTER_META[next].model, baseUrl: '' })
+        $(section + 'KeyInput').value = ''
+        if (section === 'router' && next !== 'jev') $('cleanupKeyInput').value = ''
+        routingEdited()
       }
       function setRouterStatus(text, kind) {
         const el = $('routerStatus')
         el.textContent = text || ''
         el.className = 'cfgStatus' + (kind ? ' ' + kind : '')
       }
-      function renderRouterPill(provider, hasKey) {
-        const pill = $('routerStatePill')
-        if (provider === 'off') { pill.hidden = true; return }
-        pill.hidden = false
-        if (!hasKey) { pill.textContent = 'No key'; pill.className = 'statePill warn'; return }
-        if (provider !== 'jev' && !$('routerModelInput').value.trim()) {
-          pill.textContent = 'No model'; pill.className = 'statePill warn'; return
+      function routingState(section) {
+        const provider = routingProvider(section)
+        const { model, baseUrl } = routingFields(section)
+        const cfg = savedRoutingConfig
+        const isRouter = section === 'router'
+        const matches = !!cfg && provider === (isRouter ? cfg.provider : cfg.cleanupProvider) &&
+          baseUrl === (isRouter ? cfg.baseUrl : cfg.cleanupBaseUrl)
+        const endpoint = matches ? (isRouter ? cfg.endpoint : cfg.cleanupEndpoint) : null
+        const source = matches ? (isRouter ? cfg.keySource : cfg.cleanupKeySource) : null
+        const legacy = matches && (isRouter ? cfg.hasLegacyKey : cfg.cleanupHasLegacyKey)
+        const savedModel = matches ? (isRouter ? cfg.model : cfg.cleanupModel) : ''
+        let status = 'Ready'
+        if (!matches) status = 'Save to check'
+        else if (!endpoint) status = 'Invalid URL'
+        else if (!source && provider !== 'ollama') status = legacy ? 'Re-enter key' : 'No key'
+        else if (model !== savedModel) status = 'Save to apply'
+        else if (!savedModel) status = 'No model'
+        return { provider, model, baseUrl, matches, endpoint, source, legacy, status }
+      }
+      function renderKeyState(section, { provider, baseUrl, matches, endpoint, source, legacy }) {
+        const note = $(section + 'KeyState')
+        if (!matches) note.textContent = baseUrl
+          ? 'Paste a key for the custom base URL in Advanced. Save to check.'
+          : 'Paste a key for the selected provider’s default URL. Save to check.'
+        else if (!endpoint) note.textContent = 'Enter a valid base URL before saving a key.'
+        else if (source === 'saved in plugin') note.textContent = 'Encrypted key saved for ' + endpoint + '.'
+        else if (source === 'environment') note.textContent = 'Using an environment key for ' + endpoint + '.'
+        else if (legacy) note.textContent = 'The old key has no verified recipient. Re-enter a key for ' + endpoint + '.'
+        else if (provider === 'ollama') note.textContent = 'Ollama can run without a key. Endpoint: ' + endpoint
+        else note.textContent = 'No key for ' + endpoint + '.'
+        note.classList.toggle('warn', matches && (!endpoint || (!source && (provider !== 'ollama' || legacy))))
+        $(section + 'KeyInput').placeholder = source === 'saved in plugin' ? 'Paste a new key to replace' : 'Paste API key'
+        const clear = $(section + 'ClearKeyBtn')
+        clear.hidden = !(source === 'saved in plugin' || legacy)
+        clear.textContent = source === 'saved in plugin' ? 'Clear' : 'Clear old key'
+      }
+      function syncRouterUi() {
+        const router = routingState('router')
+        const cleanup = routingState('cleanup')
+        for (const [section, state] of [['router', router], ['cleanup', cleanup]]) {
+          const meta = ROUTER_META[state.provider]
+          $(section + 'ModelInput').placeholder = meta.model
+          $(section + 'ModelNote').textContent = meta.modelNote
+          renderKeyState(section, state)
         }
-        pill.textContent = 'Ready'
-        pill.className = 'statePill ok'
-      }
-      function refreshRouterSummary() {
-        const provider = routerProviderValue()
-        let summary = providerLabel(provider)
-        if (provider !== 'off') {
-          summary += ' · ' + ($('routerModelInput').value.trim() || 'no model')
-          if (!routerHasKey) summary += ' · no key'
-          if (provider === 'jev' && $('cleanupToggle').checked) {
-            summary += cleanupHasKey || cleanupProviderValue() === 'ollama' ? ' · LLM cleanup' : ' · cleanup key missing'
-          }
-        }
-        $('routerSummary').textContent = summary
-      }
-      function keyStateText(provider, hasKey, source, isCleanup) {
-        if (provider === 'ollama' && source !== 'saved in plugin') return 'Local Ollama usually needs no key.'
-        if (hasKey && source === 'environment') return 'Using a key from your environment.'
-        if (hasKey) return 'Saved in this plugin’s encrypted secrets.'
-        return isCleanup ? 'No key saved — cleanup falls back to rules.' : 'No key saved — routing stays unavailable.'
-      }
-      function syncRouterUi(clearStale) {
-        const rp = routerProviderValue()
-        const meta = ROUTER_META[rp] || ROUTER_META.jev
-        $('routerProviderHint').textContent = meta.hint
-        $('routerModelInput').placeholder = meta.model
-        $('routerModelNote').textContent = meta.modelNote
-        $('routerBaseInput').placeholder = 'Provider default — leave empty'
-        const routerOn = rp !== 'off'
+
+        const routerOn = router.provider !== 'off'
+        $('routerProviderHint').textContent = ROUTER_META[router.provider].hint
         $('routerLlmFields').hidden = !routerOn
         $('routerAdvanced').hidden = !routerOn
-        $('routerTestBtn').disabled = !routerOn
-        if (clearStale) {
-          const bv = $('routerBaseInput').value.trim().replace(/\/+$/, '')
-          if (bv && bv !== (PROVIDER_BASES[rp] || '') && Object.values(PROVIDER_BASES).includes(bv)) $('routerBaseInput').value = ''
-        }
+        const pill = $('routerStatePill')
+        pill.hidden = !routerOn
+        pill.textContent = router.status
+        pill.className = 'statePill ' + (router.status === 'Ready' ? 'ok' : 'warn')
 
-        const cp = cleanupProviderValue()
-        const cm = ROUTER_META[cp] || ROUTER_META.openai
-        $('cleanupModelInput').placeholder = cm.model || 'gpt-4o-mini'
-        $('cleanupModelNote').textContent = cm.modelNote || 'Any chat model works.'
-        $('cleanupBaseInput').placeholder = 'Provider default — leave empty'
-        if (clearStale) {
-          const cv = $('cleanupBaseInput').value.trim().replace(/\/+$/, '')
-          if (cv && cv !== (PROVIDER_BASES[cp] || '') && Object.values(PROVIDER_BASES).includes(cv)) $('cleanupBaseInput').value = ''
-        }
-
-        const cleanupAvailable = rp === 'jev'
+        const cleanupAvailable = router.provider === 'jev'
+        const cleanupOn = cleanupAvailable && $('cleanupToggle').checked
         $('cleanupSwitchWrap').hidden = !cleanupAvailable
-        const on = cleanupAvailable && $('cleanupToggle').checked
-        $('cleanupFields').hidden = !on
-        if (!cleanupAvailable) {
-          $('cleanupHint').textContent = rp === 'off'
-            ? 'Turn the classifier on to use prompt cleanup.'
-            : 'Included — ' + providerLabel(rp) + ' rewrites the prompt in the same call.'
-        } else {
-          $('cleanupHint').textContent = on
-            ? 'An LLM strips addressing words (“say hi to…” → “hi”) before dispatch.'
-            : 'Rules only — strips “ask X to…” without calling an LLM.'
-        }
+        $('cleanupFields').hidden = !cleanupOn
+        if (cleanupOn) $('cleanupHint').textContent = 'Removes addressing words before dispatch · ' + cleanup.status
+        else if (cleanupAvailable) $('cleanupHint').textContent = 'Rules only — strips “ask X to…” without calling an LLM.'
+        else if (routerOn) $('cleanupHint').textContent = 'Included — ' + providerLabel(router.provider) + ' rewrites the prompt in the same call.'
+        else $('cleanupHint').textContent = 'Turn the classifier on to use prompt cleanup.'
+
+        let summary = providerLabel(router.provider)
+        if (routerOn) summary += ' · ' + (router.model || 'no model') + ' · ' + router.status
+        if (cleanupOn) summary += cleanup.status === 'Ready' ? ' · LLM cleanup' : ' · Cleanup: ' + cleanup.status
+        $('routerSummary').textContent = summary
+        document.querySelectorAll('#classifierDetails input, #classifierDetails button').forEach((el) => { el.disabled = routingBusy })
+        $('routerTestBtn').disabled = routingBusy || !routerOn
       }
-      async function loadRouterConfig() {
-        try {
-          const cfg = await orca.plugin.request('router.config.get')
-          if (!cfg) return
-          const provider = cfg.provider || 'jev'
-          const providerMeta = ROUTER_META[provider] || ROUTER_META.jev
-          setSegValue('routerProviderSeg', provider)
-          const modelValue = cfg.model || providerMeta.model
-          $('routerModelInput').value = modelValue
-          routerModelDrafts[provider] = modelValue
-          $('routerBaseInput').value = cfg.baseUrl || ''
-          $('routerThresholdInput').value = String(cfg.threshold ?? 0.6)
-          $('routerTimeoutInput').value = String(cfg.timeoutSec ?? 2.5)
-
-          routerHasKey = !!cfg.hasKey
-          const keySource = cfg.keySource || null
-          $('routerKeyInput').value = ''
-          $('routerKeyInput').placeholder = cfg.hasKey ? 'Saved — paste a new key to replace' : 'Paste API key'
-          $('routerKeyState').textContent = keyStateText(provider, routerHasKey, keySource, false)
-          $('routerKeyState').classList.toggle('warn', !routerHasKey)
-          $('routerClearKeyBtn').hidden = !(cfg.hasKey && keySource === 'saved in plugin')
-
-          const savedCleanup = cfg.cleanupProvider && cfg.cleanupProvider !== 'off' ? cfg.cleanupProvider : ''
-          cleanupHasKey = !!cfg.cleanupHasKey
-          if (savedCleanup) lastCleanupProvider = savedCleanup
-          const cleanupMeta = ROUTER_META[savedCleanup || lastCleanupProvider] || ROUTER_META.openai
-          $('cleanupToggle').checked = !!savedCleanup
-          setSegValue('cleanupProviderSeg', savedCleanup || lastCleanupProvider)
-          $('cleanupModelInput').value = cfg.cleanupModel || cleanupMeta.model
-          cleanupModelDrafts[savedCleanup || lastCleanupProvider] = $('cleanupModelInput').value
-          $('cleanupBaseInput').value = cfg.cleanupBaseUrl || ''
-          $('cleanupKeyInput').value = ''
-          $('cleanupKeyInput').placeholder = cfg.cleanupHasKey ? 'Saved — paste a new key to replace' : 'Paste API key'
-          $('cleanupKeyState').textContent = keyStateText(savedCleanup || lastCleanupProvider, !!cfg.cleanupHasKey, cfg.cleanupKeySource || null, true)
-          $('cleanupKeyState').classList.toggle('warn', !!savedCleanup && !cfg.cleanupHasKey)
-          $('cleanupClearKeyBtn').hidden = !(cfg.cleanupHasKey && cfg.cleanupKeySource === 'saved in plugin')
-
-          renderRouterPill(provider, routerHasKey)
-          refreshRouterSummary()
-          syncRouterUi(false)
-        } catch {
-          $('routerSummary').textContent = 'Settings unavailable'
-        }
+      function routingEdited() {
+        routingDirty = true
+        setRouterStatus('')
+        syncRouterUi()
       }
-      async function saveRouterConfig(extra) {
-        const input = {
-          provider: routerProviderValue(),
-          model: $('routerModelInput').value.trim(),
-          baseUrl: $('routerBaseInput').value.trim(),
-          threshold: parseFloat($('routerThresholdInput').value),
-          timeoutSec: parseFloat($('routerTimeoutInput').value),
-          cleanupProvider: $('cleanupToggle').checked ? cleanupProviderValue() : 'off',
-          cleanupModel: $('cleanupModelInput').value.trim(),
-          cleanupBaseUrl: $('cleanupBaseInput').value.trim()
+      function applyRoutingConfig(cfg) {
+        savedRoutingConfig = cfg
+        routingDirty = false
+        setRoutingFields('router', cfg.provider, { model: cfg.model || ROUTER_META[cfg.provider].model, baseUrl: cfg.baseUrl })
+        $('routerThresholdInput').value = String(cfg.threshold)
+        $('routerTimeoutInput').value = String(cfg.timeoutSec)
+        const cleanupOn = cfg.cleanupProvider !== 'off'
+        $('cleanupToggle').checked = cleanupOn
+        if (cleanupOn) {
+          setRoutingFields('cleanup', cfg.cleanupProvider, {
+            model: cfg.cleanupModel || ROUTER_META[cfg.cleanupProvider].model, baseUrl: cfg.cleanupBaseUrl
+          })
+        } else if (!activeSegValue('cleanupProviderSeg')) {
+          setRoutingFields('cleanup', 'openai', { model: ROUTER_META.openai.model, baseUrl: '' })
         }
-        const keyVal = $('routerKeyInput').value.trim()
-        if (keyVal) input.apiKey = keyVal
-        const cleanupKeyVal = $('cleanupKeyInput').value.trim()
-        if (cleanupKeyVal) input.cleanupApiKey = cleanupKeyVal
-        if (extra) Object.assign(input, extra)
-        const cfg = await orca.plugin.request('router.config.set', input)
         $('routerKeyInput').value = ''
         $('cleanupKeyInput').value = ''
+        syncRouterUi()
+      }
+      async function loadRouterConfig() {
+        if (routingBusy) return
+        const read = ++routingRead
+        try {
+          const cfg = await orca.plugin.request('router.config.get')
+          if (!cfg || read !== routingRead) return
+          if (!routingDirty) applyRoutingConfig(cfg)
+          else {
+            savedRoutingConfig = cfg
+            syncRouterUi()
+          }
+        } catch {
+          if (read === routingRead) {
+            savedRoutingConfig = null
+            syncRouterUi()
+            $('routerSummary').textContent = 'Settings unavailable'
+          }
+        }
+      }
+      function invalidateRoute() {
+        ++classifySeq
+        lastClassification = null
         clearRoute()
-        await loadRouterConfig()
+      }
+      async function saveRouterConfig() {
+        const provider = routingProvider('router')
+        const input = {
+          provider,
+          ...routingFields('router'),
+          threshold: parseFloat($('routerThresholdInput').value),
+          timeoutSec: parseFloat($('routerTimeoutInput').value)
+        }
+        const keyVal = $('routerKeyInput').value.trim()
+        if (provider !== 'off' && keyVal) input.apiKey = keyVal
+        if (provider === 'jev') {
+          input.cleanupProvider = $('cleanupToggle').checked ? routingProvider('cleanup') : 'off'
+          if (input.cleanupProvider !== 'off') {
+            const { model, baseUrl } = routingFields('cleanup')
+            input.cleanupModel = model
+            input.cleanupBaseUrl = baseUrl
+            const cleanupKeyVal = $('cleanupKeyInput').value.trim()
+            if (cleanupKeyVal) input.cleanupApiKey = cleanupKeyVal
+          }
+        }
+        const cfg = await orca.plugin.request('router.config.set', input)
+        applyRoutingConfig(cfg)
+        invalidateRoute()
         return cfg
       }
-      async function testRouting() {
-        setRouterStatus('Saving…')
+      async function routingAction(status, action) {
+        if (routingBusy) return
+        routingBusy = true
+        ++routingRead
+        setRouterStatus(status)
+        syncRouterUi()
         try {
-          await saveRouterConfig()
+          await action()
         } catch (e) {
-          setRouterStatus('Save failed: ' + (e && e.message ? e.message : String(e)), 'bad')
-          return
+          setRouterStatus('Failed: ' + (e && e.message ? e.message : String(e)), 'bad')
+        } finally {
+          routingBusy = false
+          syncRouterUi()
         }
-        if (routerProviderValue() === 'off') {
-          setRouterStatus('Classifier is off.', 'bad')
-          return
-        }
-        setRouterStatus('Testing…')
-        try {
+      }
+      function clearConfigKey(section) {
+        const { matches, provider, endpoint } = routingState(section)
+        if (!matches) return
+        void routingAction('Clearing…', async () => {
+          savedRoutingConfig = await orca.plugin.request('router.config.clearKey', { section, provider, endpoint })
+          $(section + 'KeyInput').value = ''
+          invalidateRoute()
+          setRouterStatus(section === 'router' ? 'Classifier key cleared' : 'Cleanup key cleared', 'ok')
+        })
+      }
+      function testRouting() {
+        void routingAction('Saving…', async () => {
+          await saveRouterConfig()
+          setRouterStatus('Testing…')
           const testText = 'ask Pocket Log to log my lunch please'
           const data = await orca.plugin.request('route.classify', { text: testText, hasAttachments: false })
           if (data && data.targetValue) {
@@ -1615,9 +1641,7 @@
           } else {
             setRouterStatus('Unavailable' + (data && data.detail ? ': ' + data.detail : data && data.reason ? ': ' + data.reason : ''), 'bad')
           }
-        } catch (e) {
-          setRouterStatus('Failed: ' + (e && e.message ? e.message : String(e)), 'bad')
-        }
+        })
       }
 
       async function dispatch() {
@@ -1795,52 +1819,35 @@
           Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter((f) => f.type.startsWith('image/')).forEach(addAttachmentFile)
         })
         $('routeChipClear').addEventListener('click', () => { clearRoute(); $('prompt').focus() })
-        $('routerSaveBtn').addEventListener('click', async () => {
-          setRouterStatus('Saving…')
-          try { await saveRouterConfig(); setRouterStatus('Saved ✓', 'ok') }
-          catch (e) { setRouterStatus('Failed: ' + (e && e.message ? e.message : String(e)), 'bad') }
-        })
-        $('routerTestBtn').addEventListener('click', () => { void testRouting() })
-        $('routerClearKeyBtn').addEventListener('click', async () => {
-          setRouterStatus('Clearing…')
-          try { await saveRouterConfig({ apiKey: null }); setRouterStatus('Saved key cleared', 'ok') }
-          catch (e) { setRouterStatus('Failed: ' + (e && e.message ? e.message : String(e)), 'bad') }
-        })
-        $('cleanupClearKeyBtn').addEventListener('click', async () => {
-          setRouterStatus('Clearing…')
-          try { await saveRouterConfig({ cleanupApiKey: null }); setRouterStatus('Cleanup key cleared', 'ok') }
-          catch (e) { setRouterStatus('Failed: ' + (e && e.message ? e.message : String(e)), 'bad') }
-        })
-        $('routerProviderSeg').addEventListener('click', (e) => {
-          const btn = e.target.closest('.segOpt')
-          if (!btn) return
-          switchRouterProvider(btn.dataset.value)
-          setRouterStatus('')
-          syncRouterUi(true)
-          renderRouterPill(btn.dataset.value, routerHasKey)
-          refreshRouterSummary()
-        })
-        $('cleanupProviderSeg').addEventListener('click', (e) => {
-          const btn = e.target.closest('.segOpt')
-          if (!btn) return
-          switchCleanupProvider(btn.dataset.value)
-          setRouterStatus('')
-          syncRouterUi(true)
-        })
-        $('cleanupToggle').addEventListener('change', () => {
-          setRouterStatus('')
-          syncRouterUi(false)
-          refreshRouterSummary()
-        })
-        document.querySelectorAll('#classifierDetails input').forEach((el) => {
-          el.addEventListener('input', () => {
-            setRouterStatus('')
-            if (el.id === 'routerModelInput') {
-              renderRouterPill(routerProviderValue(), routerHasKey)
-              refreshRouterSummary()
-            }
+        $('routerSaveBtn').addEventListener('click', () => {
+          void routingAction('Saving…', async () => {
+            await saveRouterConfig()
+            setRouterStatus('Saved ✓', 'ok')
           })
         })
+        $('routerTestBtn').addEventListener('click', testRouting)
+        for (const section of ['router', 'cleanup']) {
+          $(section + 'ClearKeyBtn').addEventListener('click', () => clearConfigKey(section))
+          $(section + 'ProviderSeg').addEventListener('click', (e) => {
+            const btn = e.target.closest('.segOpt')
+            if (btn) switchRoutingProvider(section, btn.dataset.value)
+          })
+          $(section + 'BaseInput').addEventListener('input', () => { $(section + 'KeyInput').value = '' })
+        }
+        $('cleanupToggle').addEventListener('change', () => {
+          if (!$('cleanupToggle').checked) $('cleanupKeyInput').value = ''
+          routingEdited()
+        })
+        document.querySelectorAll('#classifierDetails input:not(#cleanupToggle)').forEach((el) => {
+          el.addEventListener('input', routingEdited)
+        })
+        try {
+          orca.settings.onDidChange(({ key }) => {
+            if (!key.startsWith('router') && !key.startsWith('cleanup')) return
+            invalidateRoute()
+            void loadRouterConfig()
+          })
+        } catch {}
         $('modeManualBtn').addEventListener('click', () => setRouteMode('manual'))
         $('modeAutoBtn').addEventListener('click', () => setRouteMode('auto'))
         $('dispatchBtn').addEventListener('click', () => { void dispatch() })

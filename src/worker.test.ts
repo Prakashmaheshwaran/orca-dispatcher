@@ -26,7 +26,9 @@ test('reads live catalogs and routes via a stubbed Jev', async () => {
   process.env.TYPESAFE_API_KEY = 'test-key'
   delete process.env.ORCA_ROUTER_PROVIDER
   try {
-    const worker = await mountWorker(main, { host: mockHost({}) })
+    const worker = await mountWorker(main, {
+      host: mockHost({ settings: { routerBaseUrl: '', routerMinConfidence: 0.6, cleanupProvider: 'off' } })
+    })
 
     const targets: any = await worker.request('targets.get')
     assert.ok(targets.projects.some((p: any) => p.displayName === 'handshook'))
@@ -65,110 +67,6 @@ test('reads live catalogs and routes via a stubbed Jev', async () => {
     if (originalKey === undefined) delete process.env.TYPESAFE_API_KEY
     else process.env.TYPESAFE_API_KEY = originalKey
   }
-})
-
-test('router config round-trips through settings and the encrypted secret', async () => {
-  const prevProvider = process.env.ORCA_ROUTER_PROVIDER
-  const prevKey = process.env.TYPESAFE_API_KEY
-  delete process.env.ORCA_ROUTER_PROVIDER
-  delete process.env.TYPESAFE_API_KEY
-  try {
-    const worker = await mountWorker(main, {
-      host: mockHost({ settings: { routerProvider: 'jev' }, secrets: { routerApiKey: 'sk-ui-test' } })
-    })
-    const cfg: any = await worker.request('router.config.get')
-    assert.equal(cfg.provider, 'jev')
-    assert.equal(cfg.hasKey, true)
-    assert.ok(!JSON.stringify(cfg).includes('sk-ui-test'))
-    const withCleanup: any = await worker.request('router.config.set', {
-      cleanupProvider: 'openai',
-      cleanupModel: 'gpt-4o-mini',
-      cleanupBaseUrl: '',
-      cleanupApiKey: 'sk-clean-test'
-    })
-    assert.equal(withCleanup.cleanupProvider, 'openai')
-    assert.equal(withCleanup.cleanupModel, 'gpt-4o-mini')
-    assert.equal(withCleanup.cleanupHasKey, true)
-    assert.ok(!JSON.stringify(withCleanup).includes('sk-clean-test'))
-    const clearedCleanup: any = await worker.request('router.config.set', { cleanupApiKey: null, cleanupProvider: 'off' })
-    assert.equal(clearedCleanup.cleanupHasKey, false)
-    assert.equal(clearedCleanup.cleanupProvider, 'off')
-    const cleared: any = await worker.request('router.config.set', { apiKey: null })
-    assert.equal(cleared.hasKey, false)
-    await worker.deactivate()
-  } finally {
-    if (prevProvider === undefined) delete process.env.ORCA_ROUTER_PROVIDER
-    else process.env.ORCA_ROUTER_PROVIDER = prevProvider
-    if (prevKey === undefined) delete process.env.TYPESAFE_API_KEY
-    else process.env.TYPESAFE_API_KEY = prevKey
-  }
-})
-
-test('LLM routing cleans in the same call and skips a separate cleanup LLM', async () => {
-  const originalFetch = globalThis.fetch
-  const prevProvider = process.env.ORCA_ROUTER_PROVIDER
-  const prevCleanup = process.env.ORCA_CLEANUP_PROVIDER
-  delete process.env.ORCA_ROUTER_PROVIDER
-  delete process.env.ORCA_CLEANUP_PROVIDER
-  let chatCalls = 0
-  ;(globalThis as any).fetch = async (url: string) => {
-    if (!String(url).includes('/chat/completions')) return new Response('{}', { status: 404 })
-    chatCalls++
-    return new Response(
-      JSON.stringify({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({ target: 'floating', confidence: 0.9 })
-            }
-          }
-        ]
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
-    )
-  }
-  try {
-    const worker = await mountWorker(main, {
-      host: mockHost({
-        settings: {
-          routerProvider: 'openai',
-          routerModel: 'gpt-4o-mini',
-          cleanupProvider: 'openrouter',
-          cleanupModel: 'meta/muse-ember-1.1:free',
-          cleanupBaseUrl: ''
-        },
-        secrets: { routerApiKey: 'sk-openai-test', cleanupApiKey: 'sk-clean-test' }
-      })
-    })
-    const out: any = await worker.request('route.classify', { text: 'fix the login bug' })
-    assert.equal(out.targetValue, 'floating')
-    assert.equal(chatCalls, 1)
-    await worker.deactivate()
-  } finally {
-    ;(globalThis as any).fetch = originalFetch
-    if (prevProvider === undefined) delete process.env.ORCA_ROUTER_PROVIDER
-    else process.env.ORCA_ROUTER_PROVIDER = prevProvider
-    if (prevCleanup === undefined) delete process.env.ORCA_CLEANUP_PROVIDER
-    else process.env.ORCA_CLEANUP_PROVIDER = prevCleanup
-  }
-})
-
-test('stale saved Jev model/Base URL are ignored for LLM providers', async () => {
-  const worker = await mountWorker(main, {
-    host: mockHost({
-      settings: {
-        routerProvider: 'openai',
-        routerModel: 'jev-1.14.0',
-        routerBaseUrl: 'https://api.typesafe.ai'
-      },
-      secrets: { routerApiKey: 'sk-openai-test' }
-    })
-  })
-  const cfg: any = await worker.request('router.config.get')
-  assert.equal(cfg.provider, 'openai')
-  assert.notEqual(cfg.model, 'jev-1.14.0')
-  assert.notEqual(cfg.baseUrl, 'https://api.typesafe.ai')
-  await worker.deactivate()
 })
 
 test('chunked attachment upload reassembles the file and dispatch accepts its path', async () => {

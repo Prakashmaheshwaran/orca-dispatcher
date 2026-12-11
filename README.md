@@ -94,20 +94,31 @@ itself.
 **Configure it in the UI:** open the panel's **Routing & cleanup**
 section (or Settings → Plugins → Dispatcher for provider/model/threshold)
 and paste your key there — it's stored in the plugin's encrypted secrets
-store, never in the repo. The section's **Test** button verifies
-the key end-to-end. Typing a task then suggests its target — project,
-bot, or floating window — in a chip above the composer, and dispatch
-follows the chip. Manual cycling/picking always overrides and teaches
-it via logged corrections kept in plugin storage.
+store for the selected provider and base URL. Choose those before entering
+a key. Returning to the same provider and URL restores its saved key;
+**Clear** removes that selection's saved key. Classifier and cleanup keys
+are stored independently. Re-enter any key saved before recipient scoping.
+The section's **Test** button verifies routing end-to-end. Typing a task
+suggests its target — project, bot, or floating window — in a chip above
+the composer. Dispatch follows the chip. Manual cycling/picking always
+overrides and teaches it via logged corrections kept in plugin storage.
 
-Environment variables still work as a fallback (UI settings win):
-`TYPESAFE_API_KEY`, `ORCA_ROUTER_PROVIDER`
+Environment variables still work as a fallback (UI settings win).
+`TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `OPENROUTER_API_KEY`
+apply only to their provider's default base URL. To use an
+`ORCA_ROUTER_API_KEY` or `ORCA_CLEANUP_API_KEY`, explicitly set the
+matching `ORCA_ROUTER_PROVIDER` or `ORCA_CLEANUP_PROVIDER`; also set the
+matching `*_BASE_URL` for a custom endpoint. A generic key applies only
+when that provider and URL are selected for its section. Use the final
+HTTP(S) base URL without credentials, query parameters, or redirects.
+
+Router settings: `ORCA_ROUTER_PROVIDER`
 (`jev`|`openai`|`openrouter`|`ollama`|`off`, default `jev`),
 `ORCA_ROUTER_MODEL` (default `jev-1.14.0`), `ORCA_ROUTER_BASE_URL`,
 `ORCA_ROUTER_MIN_CONFIDENCE` (default `0.6`),
-`ORCA_ROUTER_TIMEOUT_SEC` (default `2.5`). Without a key the router
-reports unavailable and Auto-route dispatch falls back to the Floating
-window silently.
+`ORCA_ROUTER_TIMEOUT_SEC` (default `2.5`). If a provider needs a key and
+none matches, Auto-route dispatch falls back to the Floating window.
+Ollama can run without a key.
 Your task text is sent to the provider for classification; set the
 provider to `off` to disable.
 
