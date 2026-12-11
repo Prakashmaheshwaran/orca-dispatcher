@@ -8,10 +8,13 @@ import { appendFile, mkdir, readFile, readdir, rename, stat, writeFile } from 'n
 import { homedir, tmpdir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { AgentT, BotT, DispatchInput, DispatchJob, LiveStateT, ModelT, ProjectT, RoutingConfigSummary, WorktreeT } from './protocol'
+import type { AddressEdit, AgentT, BotT, DispatchInput, DispatchJob, LiveStateT, ModelT, ProjectT, RoutingConfigSummary, WorktreeT } from './protocol'
 import { clearRoutingKey, loadRoutingConfig, routingSummary, saveRoutingConfig, type ModelConfig } from './routing-config'
 
 type AnyRec = Record<string, any>
+
+const MAX_PROMPT_LENGTH = 8000
+const ROUTE_PREVIEW_LENGTH = 4000
 
 function orcaBin(): string {
   const env = (process.env.ORCA_CLI_COMMAND || '').trim()
@@ -875,7 +878,7 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
   const mode = String(input.mode || 'worktree').trim().toLowerCase()
   if (!['worktree', 'bot', 'floating'].includes(mode)) throw new Error('unknown mode: ' + mode)
   if (!prompt.trim()) throw new Error('prompt is empty')
-  if (prompt.length > 8000) throw new Error('prompt too long (max 8000 chars)')
+  if (prompt.length > MAX_PROMPT_LENGTH) throw new Error('prompt too long (max ' + MAX_PROMPT_LENGTH + ' chars)')
   const rawAtts = (input as any).attachments
   if (rawAtts !== undefined && (!Array.isArray(rawAtts) || rawAtts.length > 4)) {
     throw new Error('attachments must be a list of at most 4 images')
@@ -1259,14 +1262,16 @@ function labelPattern(label: string): string {
   }).join('[ \\t]+')
 }
 
-function cleanAddressing(text: string, target: { value: string; label: string }): string {
+function findAddressEdit(text: string, target: { value: string; label: string }): AddressEdit | undefined {
   const label = target.label.trim()
-  if (!label || /[\r\n\u2028\u2029]/.test(label)) return text
+  if (!label || /[\r\n\u2028\u2029]/.test(label)) return undefined
   const space = '[ \\t]+'
   const address = `(?:the${space})?${labelPattern(label)}`
   // A standalone "say hi to <target>" keeps the original greeting and its punctuation.
   const greeting = new RegExp(`^say${space}(hi|hello|hey)${space}to${space}${address}([.!?]*\\s*)$`, 'iu').exec(text)
-  if (greeting) return greeting[1] + greeting[2]
+  if (greeting) {
+    return { prefix: text.slice(0, text.length - greeting[2].length), replacement: greeting[1] }
+  }
 
   const delimiter = '(?:[ \\t]*[:,—]|[ \\t]+-)'
   const routingVerb = `(?:dispatch|route|send|run|do)${space}`
@@ -1284,9 +1289,8 @@ function cleanAddressing(text: string, target: { value: string; label: string })
   }
   // Consume one separator, then copy the entire body, including its indentation.
   const prefix = new RegExp(`^(?:${prefixes.join('|')})(?:\\r\\n|[ \\t\\r\\n])`, 'iu').exec(text)
-  if (!prefix) return text
-  const body = text.slice(prefix[0].length)
-  return body.trim() ? body : text
+  if (!prefix || !text.slice(prefix[0].length).trim()) return undefined
+  return { prefix: prefix[0], replacement: '' }
 }
 
 const CLEANUP_INSTRUCTIONS = 'Copy the task body verbatim, including punctuation and line breaks. Keep the original task if no explicit address is present. Examples: say hi to Mr Eggbot -> hi; ask Pocket Log to log my lunch -> log my lunch; dispatch a floating session to plan my day -> plan my day.'
@@ -1423,11 +1427,14 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
   const hit = routeCache.get(cacheKey)
   if (hit && Date.now() - hit.ts < 300000) return hit.out
   const opts = await routeCatalog()
+  // Bound provider input without breaking a surrogate pair at the preview boundary.
+  const splitsPair = (text.codePointAt(ROUTE_PREVIEW_LENGTH - 1) ?? 0) > 0xffff
+  const preview = text.slice(0, splitsPair ? ROUTE_PREVIEW_LENGTH - 1 : ROUTE_PREVIEW_LENGTH)
   let result: { choice: string; confidence: number; model?: string; cleanedPrompt?: string } | null = null
   let err = ''
   try {
-    if (provider === 'jev') result = await classifyJev(text, hasAtt, opts, orca, cfg, timeoutMs)
-    else result = await classifyOpenAI(text, hasAtt, opts, orca, cfg, timeoutMs)
+    if (provider === 'jev') result = await classifyJev(preview, hasAtt, opts, orca, cfg, timeoutMs)
+    else result = await classifyOpenAI(preview, hasAtt, opts, orca, cfg, timeoutMs)
   } catch (e: any) {
     err = String(e?.message || e)
   }
@@ -1440,11 +1447,11 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
   const conf = Math.round(result.confidence * 1000) / 1000
   // Jev only routes; an LLM router proposes cleanup in the same call.
   const proposed = provider === 'jev' && cleanupCfg.provider !== 'off'
-    ? await cleanupPromptLLM(text, opt?.label ?? result.choice, cleanupCfg, timeoutMs)
+    ? await cleanupPromptLLM(preview, opt?.label ?? result.choice, cleanupCfg, timeoutMs)
     : result.cleanedPrompt
-  const ruleCleaned = opt ? cleanAddressing(text, opt) : text
-  // A provider can keep the original or propose exactly the verified removal.
-  const cleanedPrompt = proposed === text || proposed === ruleCleaned ? proposed : ruleCleaned
+  // An unchanged preview opts out of cleanup. Any edit is verified against the full task.
+  const addressEdit = opt && proposed !== preview ? findAddressEdit(text, opt) : undefined
+  const cleanedPrompt = addressEdit ? addressEdit.replacement + text.slice(addressEdit.prefix.length) : text
   const out: any = {
     targetValue: conf >= threshold ? result.choice : null,
     suggestedValue: result.choice,
@@ -1452,6 +1459,7 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
     icon: opt ? opt.icon : null,
     confidence: conf,
     cleanedPrompt,
+    addressEdit,
     provider,
     model: result.model || cfg.model
   }
@@ -1565,7 +1573,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('attachment.finish', async ({ id }: { id: string }) => attachmentFinish(id))
 
   orca.panels.handle('route.classify', async ({ text, hasAttachments }: { text: string; hasAttachments?: boolean }) => {
-    const t = String(text || '').slice(0, 4000)
+    const t = String(text || '')
+    if (t.length > MAX_PROMPT_LENGTH) throw new Error('prompt too long (max ' + MAX_PROMPT_LENGTH + ' chars)')
     if (t.trim().length < 3) return { targetValue: null, suggestedValue: null, confidence: 0, reason: 'too_short' }
     await configWrite
     return classifyRoute(orca, t, !!hasAttachments)

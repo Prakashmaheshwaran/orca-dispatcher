@@ -386,17 +386,21 @@ test('a declined composer submission preserves the draft and releases the claim'
   const cli = fakeCli(t)
   const worker = await mountWorker(main, { host: mockHost({}) })
   t.after(() => worker.deactivate())
-  const panel = await mountPanel(worker)
-  const longDraft = 'x'.repeat(8001)
-  panel.type(longDraft)
+  let refuse = true
+  const panel = await mountPanel(worker, {
+    async beforeRequest(name) {
+      if (name === 'dispatch.send' && refuse) throw Error('Fixture rejected the submission')
+    }
+  })
+  panel.type(input.prompt)
   panel.enter()
   await turn()
-  assert.match(panel.element('errorBox').textContent, /prompt too long/)
-  assert.equal(panel.prompt.value, longDraft)
+  assert.match(panel.element('errorBox').textContent, /Fixture rejected/)
+  assert.equal(panel.prompt.value, input.prompt)
   assert.equal(panel.dispatch.disabled, false)
   assert.equal(cli.actions().length, 0)
 
-  panel.type(input.prompt)
+  refuse = false
   panel.enter()
   await turn()
   assert.equal(cli.actions().length, 1)

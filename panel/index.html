@@ -471,6 +471,7 @@
 
     <script>
       const $ = (id) => document.getElementById(id)
+      const MAX_PROMPT_LENGTH = 8000
       const SVG_LAYERS = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>'
       const MASCOT_EMOJI = { A: '🐧', N: '🐧', M: '🪼', E: '🦫' }
 
@@ -1379,9 +1380,11 @@
         renderAutoSummary()
       }
       function classifyRoute() {
-        const raw = $('prompt').value
-        const text = raw.trim()
-        if (routeMode !== 'auto' || parseMention(raw) || text.length < 3) { clearRoute(); return null }
+        const text = $('prompt').value
+        if (routeMode !== 'auto' || parseMention(text) || text.length > MAX_PROMPT_LENGTH || text.trim().length < 3) {
+          clearRoute()
+          return null
+        }
         const hasAttachments = attachments.length > 0
         if (pendingClassification?.seq === classifySeq && pendingClassification.text === text &&
           pendingClassification.hasAttachments === hasAttachments) {
@@ -1390,11 +1393,18 @@
         const seq = ++classifySeq
         const result = orca.plugin.request('route.classify', { text, hasAttachments }).then((data) => {
           if (!data) return null
+          // Older workers may return only a cleaned preview. Keep the entire original unless the edit matches.
+          const edit = data.addressEdit
+          let prompt = text
+          if (edit && typeof edit.prefix === 'string' && edit.prefix &&
+              typeof edit.replacement === 'string' && text.startsWith(edit.prefix)) {
+            prompt = edit.replacement + text.slice(edit.prefix.length)
+          }
           const target = data.targetValue
-            ? { value: data.targetValue, label: data.label, cleanedPrompt: data.cleanedPrompt || text, text, hasAttachments }
+            ? { value: data.targetValue, label: data.label, prompt, text, hasAttachments }
             : null
           // A submission can use its own result even when a newer draft owns the chip.
-          if (seq !== classifySeq || routeMode !== 'auto' || $('prompt').value.trim() !== text ||
+          if (seq !== classifySeq || routeMode !== 'auto' || $('prompt').value !== text ||
             (attachments.length > 0) !== hasAttachments) {
             return target
           }
@@ -1677,13 +1687,16 @@
       }
 
       function dispatch() {
-        const draft = $('prompt').value
-        const rawText = draft.trim()
-        if (!rawText) return
+        const rawText = $('prompt').value
+        if (!rawText.trim()) return
         return runSubmission(async (submissionId) => {
           const submittedAttachments = attachments.slice()
           const auto = routeMode === 'auto'
-          const explicit = resolveMention(draft) || (mention && mention.token ? mention : null)
+          const explicit = resolveMention(rawText) || (mention && mention.token ? mention : null)
+          if ((explicit?.prompt || rawText).length > MAX_PROMPT_LENGTH) {
+            setError('prompt too long (max ' + MAX_PROMPT_LENGTH + ' chars)')
+            return
+          }
           const effAgent = auto ? ((agents.find((a) => a.default) || agents[0] || {}).id || undefined) : (agentId || undefined)
           const effModel = auto ? {} : (modelId ? { modelId, effort } : {})
           const contextProjectId = attachProjectContext ? attachProjectId : ''
@@ -1719,7 +1732,7 @@
             effMode = 'floating'
             if (route?.value.startsWith('bot:')) { effMode = 'bot'; effBotId = route.value.slice(4) }
             else if (route?.value.startsWith('project:')) { effMode = 'worktree'; effProjectId = route.value.slice(8) }
-            if (route) effPrompt = route.cleanedPrompt
+            if (route) effPrompt = route.prompt
           } else if (!selectedTarget()) {
             return
           }
@@ -1756,7 +1769,7 @@
             input.attachments = uploaded
           }
           await sendSubmission(submissionId, input)
-          if ($('prompt').value === draft) {
+          if ($('prompt').value === rawText) {
             $('prompt').value = ''
             invalidateRoute()
             syncMention()
