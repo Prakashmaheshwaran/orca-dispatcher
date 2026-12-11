@@ -56,9 +56,9 @@ export type DispatchJob = {
   prompt: string
   createdAt: string
   worktreeId: string | null
-  /** Terminal handle (term_…) or chat/session id the dispatch landed in. */
+  /** Agent launch handle/session address or confirmed bot handoff address. Older bot rows may hold a message ID. */
   handle?: string | null
-  /** What Orca opened for the job: worktree, floating, home-chat, bot-chat, … */
+  /** Launch kind: structured or terminal for agents, home-chat or bot-chat for bots. */
   surface?: string | null
   /** Saved attachment file names handed to the agent. */
   attachments?: string[]
@@ -66,7 +66,7 @@ export type DispatchJob = {
   liveState?: LiveStateT | null
   /** The agent's own outcome when it finished (success, failure, …). */
   liveOutcome?: string | null
-  /** Bot chat the job lives in, so job.open can focus it again. */
+  /** Session captured by a Home chat dispatch; older bot handoffs may have an open-only hint here. */
   botChatId?: string | null
   /** True when the job was launched into an existing worktree instead of a new one. */
   existingWorktree?: boolean
