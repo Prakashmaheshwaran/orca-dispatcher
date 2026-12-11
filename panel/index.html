@@ -184,6 +184,13 @@
       .attChips:empty { display: none; }
       .attChip { position: relative; flex: none; }
       .attChip img { width: 56px; height: 56px; object-fit: cover; border-radius: 10px; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); display: block; }
+      .attLabel {
+        display: block; max-width: 180px; padding: 7px 10px; border-radius: 10px;
+        border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .attMissing { border-color: #5f2626; background: #2b1212; color: #ffc9c9; }
+      .attachmentStatus { margin-bottom: 8px; }
       .attRemove {
         position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%;
         background: #26262c; color: #fff; font-size: 11px; line-height: 1; display: grid; place-items: center; border: 1px solid #3a3a41;
@@ -438,6 +445,7 @@
 
     <div class="composer" id="composer">
       <div class="attChips" id="attChips"></div>
+      <div class="attachmentStatus muted xs" id="attachmentStatus" role="status" hidden></div>
       <div class="mentionPop" id="mentionPop" hidden><div class="pickList" id="mentionList"></div></div>
       <textarea id="prompt" rows="4" placeholder="Describe the task… (@target to route, ⌘V paste images)"></textarea>
       <div id="mentionChip" class="routeChip mentionChip" hidden>
@@ -1002,6 +1010,12 @@
         })
       }
       function editJob(j) {
+        attachments.forEach(revokeAttachmentPreview)
+        const restoring = Array.isArray(j.attachments)
+          ? j.attachments.map((_, i) => ({ name: 'Saved image ' + (i + 1), state: 'pending' }))
+          : []
+        attachments = restoring.slice()
+        setError('')
         setRouteMode('manual')
         if (j.mode === 'bot') sel = { ...sel, mode: 'bot', botId: j.botId || sel.botId }
         else if (j.mode === 'floating') sel = { ...sel, mode: 'floating' }
@@ -1020,6 +1034,8 @@
         renderTarget()
         renderAgents()
         renderModels()
+        renderAttChips()
+        if (restoring.length) void restoreJobAttachments(j.id, restoring)
         if (j.mode === 'worktree' && worktreeMode === 'existing') void loadWorktrees(true)
         $('prompt').focus()
       }
@@ -1138,11 +1154,14 @@
           renderJobs()
         } catch {}
       }
+      function attachmentsReady() {
+        return attachments.every((att) => att.state === 'ready')
+      }
       function syncDispatchBtn() {
         const ready = mention
           ? mention.target && mention.prompt.trim()
           : (routeMode === 'auto' || selectedTarget()) && $('prompt').value.trim()
-        $('dispatchBtn').disabled = activeSubmissionId !== null || !ready
+        $('dispatchBtn').disabled = activeSubmissionId !== null || !ready || !attachmentsReady()
       }
       async function runSubmission(submit) {
         if (activeSubmissionId !== null) return
@@ -1173,32 +1192,88 @@
       function renderAttChips() {
         const wrap = $('attChips')
         wrap.replaceChildren()
-        attachments.forEach((a, i) => {
+        for (const att of attachments) {
           const chip = document.createElement('span'); chip.className = 'attChip'
-          const img = document.createElement('img'); img.src = a.dataUrl; img.alt = a.name
+          const content = document.createElement(att.preview ? 'img' : 'span')
+          if (att.preview) {
+            content.src = att.preview
+            content.alt = att.name
+          } else {
+            content.className = 'attLabel xs' + (att.state === 'missing' ? ' attMissing' : '')
+            content.textContent = (att.state === 'missing' ? 'Missing: ' : '') + att.name
+          }
+          content.title = content.textContent || att.name
           const rm = document.createElement('button')
-          rm.type = 'button'; rm.className = 'attRemove'; rm.textContent = '×'; rm.title = 'Remove image'
-          rm.addEventListener('click', () => { attachments.splice(i, 1); renderAttChips() })
-          chip.append(img, rm)
+          rm.type = 'button'; rm.className = 'attRemove'; rm.textContent = '×'; rm.title = 'Remove image: ' + att.name
+          rm.setAttribute('aria-label', rm.title)
+          rm.addEventListener('click', () => removeAttachments([att]))
+          chip.append(content, rm)
           wrap.appendChild(chip)
+        }
+        const status = $('attachmentStatus')
+        if (attachments.some((att) => att.state === 'missing')) {
+          status.textContent = 'Remove unavailable images, then reattach any you still need.'
+        } else {
+          status.textContent = attachmentsReady() ? '' : 'Loading images…'
+        }
+        status.hidden = !status.textContent
+        syncDispatchBtn()
+      }
+      function revokeAttachmentPreview(att) {
+        if (att.preview) URL.revokeObjectURL(att.preview)
+      }
+      function removeAttachments(items) {
+        for (const att of items) {
+          const i = attachments.indexOf(att)
+          if (i === -1) continue
+          attachments.splice(i, 1)
+          revokeAttachmentPreview(att)
+        }
+        renderAttChips()
+      }
+      async function restoreJobAttachments(jobId, items) {
+        let restored = []
+        try {
+          const out = await orca.plugin.request('job.attachments.get', { id: jobId })
+          restored = out?.attachments || []
+        } catch {}
+        // An edit or removal may have displaced these chips while the worker checked them.
+        if (!items.some((att) => attachments.includes(att))) return
+        items.forEach((att, i) => {
+          const file = restored[i]
+          if (file) att.name = file.name
+          att.state = file?.available ? 'ready' : 'missing'
+          if (file?.available) att.sourceJobId = jobId
         })
+        renderAttChips()
       }
       function addAttachmentFile(file) {
         if (!file.type.startsWith('image/')) return
         if (attachments.length >= 4) { setError('You can attach up to 4 images.'); return }
         if (file.size > 8 * 1024 * 1024) { setError('Image too large (max 8 MB): ' + (file.name || 'image')); return }
-        file.arrayBuffer().then((buf) => {
-          attachments.push({ name: file.name || 'pasted-image', type: file.type || '', size: file.size, buffer: buf, dataUrl: URL.createObjectURL(file) })
+        // Reserve the slot before reading; Edit can replace the draft while the read is pending.
+        const att = { name: file.name || 'pasted-image', type: file.type, state: 'pending' }
+        attachments.push(att)
+        renderAttChips()
+        file.arrayBuffer().then((buffer) => {
+          if (!attachments.includes(att)) return
+          att.preview = URL.createObjectURL(file)
+          att.buffer = buffer
+          att.state = 'ready'
           renderAttChips()
-        }).catch(() => setError('Could not read that image.'))
+        }).catch(() => {
+          if (!attachments.includes(att)) return
+          att.state = 'missing'
+          renderAttChips()
+        })
       }
       function bytesToB64(bytes) {
         let s = ''
         for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192))
         return btoa(s)
       }
-      async function uploadAttachment(att) {
-        if (!att.buffer) return { name: att.name, dataUrl: att.dataUrl }
+      async function prepareAttachment(att) {
+        if (att.sourceJobId) return { name: att.name, sourceJobId: att.sourceJobId }
         const { id } = await orca.plugin.request('attachment.begin', { name: att.name, type: att.type || '' })
         const bytes = new Uint8Array(att.buffer)
         const chunkSize = 24576
@@ -1719,11 +1794,12 @@
 
       function dispatch() {
         const rawText = $('prompt').value
-        if (!rawText.trim()) return
+        if (!rawText.trim() || !attachmentsReady()) return
         const explicit = resolveMention(rawText)
         if (explicit && (!explicit.target || !explicit.prompt.trim())) return
         return runSubmission(async (submissionId) => {
-          const submittedAttachments = attachments.slice()
+          const submittedDraft = attachments
+          const submittedAttachments = submittedDraft.slice()
           const auto = routeMode === 'auto'
           if ((explicit?.prompt || rawText).length > MAX_PROMPT_LENGTH) {
             setError('prompt too long (max ' + MAX_PROMPT_LENGTH + ' chars)')
@@ -1798,19 +1874,19 @@
           if (submittedAttachments.length) {
             const uploaded = []
             for (const att of submittedAttachments) {
-              $('dispatchBtn').textContent = 'Uploading image ' + (uploaded.length + 1) + '/' + submittedAttachments.length + '…'
-              uploaded.push(await uploadAttachment(att))
+              if (!att.sourceJobId) $('dispatchBtn').textContent = 'Uploading image ' + (uploaded.length + 1) + '/' + submittedAttachments.length + '…'
+              uploaded.push(await prepareAttachment(att))
             }
             input.attachments = uploaded
           }
           await sendSubmission(submissionId, input)
+          if (attachments !== submittedDraft) return
           if ($('prompt').value === rawText) {
             $('prompt').value = ''
             invalidateRoute()
             syncMention()
           }
-          attachments = attachments.filter((att) => !submittedAttachments.includes(att))
-          renderAttChips()
+          removeAttachments(submittedAttachments)
         })
       }
       async function loadAll() {
