@@ -488,7 +488,7 @@
       // Bot project context is opt-in (bug fix: never leak a project silently).
       let attachProjectContext = false, attachProjectId = ''
       // Inline @target routing in the composer.
-      let mention = null, mentionMatches = [], mentionIndex = 0, mentionOpen = false
+      let mentionSelection = null, mention = null, mentionIndex = -1, mentionOpen = false
       // Monotonic guard so a stale classifier answer never wins.
       let classifySeq = 0
       let followupFor = null
@@ -1018,14 +1018,14 @@
         if (j.agent) agentId = j.agent
         modelId = j.modelId || ''
         effort = j.effort || 'default'
+        mentionSelection = null
         $('prompt').value = j.prompt || ''
+        syncMention()
         saveSel()
         renderTarget()
         renderAgents()
         renderModels()
         if (j.mode === 'worktree' && worktreeMode === 'existing') void loadWorktrees(true)
-        syncDispatchBtn()
-        syncMention()
         $('prompt').focus()
       }
       function renderJobs() {
@@ -1143,8 +1143,10 @@
         } catch {}
       }
       function syncDispatchBtn() {
-        const canRoute = routeMode === 'auto' || !!selectedTarget() || !!mention || !!resolveMention($('prompt').value)
-        $('dispatchBtn').disabled = busy || !canRoute || !$('prompt').value.trim()
+        const ready = mention
+          ? mention.target && mention.prompt.trim()
+          : (routeMode === 'auto' || selectedTarget()) && $('prompt').value.trim()
+        $('dispatchBtn').disabled = busy || !ready
       }
       function renderAttChips() {
         const wrap = $('attChips')
@@ -1194,24 +1196,61 @@
       function mentionCandidates() {
         const list = []
         projects.forEach((p) => list.push({ value: 'project:' + p.id, label: p.displayName, kind: 'project', names: [p.displayName] }))
-        bots.filter((b) => !b.paused).forEach((b) => list.push({ value: 'bot:' + b.id, label: b.name, kind: 'bot', names: [b.name] }))
+        bots.filter((b) => b.id && !b.paused).forEach((b) => list.push({ value: 'bot:' + b.id, label: b.name, kind: 'bot', names: [b.name] }))
         list.push({ value: 'floating', label: 'Floating window', kind: 'floating', names: ['floating', 'floating window'] })
         list.push({ value: 'current', label: 'Current workspace', kind: 'current', names: ['current', 'current workspace'] })
         return list
       }
-      function parseMention(text) {
-        const t = String(text || '')
-        const m = /^@([^\s]+)/.exec(t)
-        if (!m) return null
-        return { token: m[1], rest: t.slice(m[0].length).replace(/^\s+/, '') }
+      function mentionRemainder(text, end) {
+        // Consume the separator, preserving any indentation and trailing whitespace.
+        return text.slice(end).replace(/^(?:\r\n|\s)/, '')
       }
-      function resolveMention(text) {
-        const p = parseMention(text)
-        if (!p) return null
-        const q = normalizeTargetName(p.token)
-        if (!q) return null
-        const hit = mentionCandidates().find((c) => c.names.some((n) => normalizeTargetName(n) === q))
-        return hit ? { ...hit, token: p.token, prompt: p.rest } : null
+      function resolveMention(raw) {
+        const text = raw.trimStart()
+        if (!text.startsWith('@')) {
+          mentionSelection = null
+          return null
+        }
+        const candidates = mentionCandidates()
+        if (mentionSelection) {
+          const { prefix, value } = mentionSelection
+          const next = text[prefix.length]
+          if (text.startsWith(prefix) && (!next || /\s/.test(next))) {
+            const target = candidates.find((c) => c.value === value)
+            return target
+              ? { target, prompt: mentionRemainder(text, prefix.length) }
+              : { error: 'The selected @target is no longer available.' }
+          }
+          mentionSelection = null
+        }
+
+        // Typed names can span words on the first line. Keep each possible end
+        // so choosing a short or long name removes only that destination.
+        const line = text.slice(1).split(/[\r\n\u2028\u2029]/, 1)[0]
+        const spans = []
+        let key = ''
+        for (const word of line.matchAll(/\S+/g)) {
+          const part = normalizeTargetName(word[0])
+          if (!key && (word.index !== 0 || !part)) break
+          if (!part) continue
+          key += part
+          spans.push({ key, end: 1 + word.index + word[0].length })
+        }
+        const first = spans[0] || { key: '', end: /^@\S*/.exec(text)[0].length }
+        const matches = candidates.flatMap((target) => {
+          const names = target.names.map(normalizeTargetName)
+          const exact = spans.findLast((span) => names.includes(span.key))
+          const prefix = spans.findLast((span) => names.some((name) => name.startsWith(span.key)))
+          const span = exact || prefix || (names.some((name) => name.includes(first.key)) ? first : null)
+          return span ? [{ target, end: span.end, exact: !!exact, prefixEnd: prefix?.end || 0 }] : []
+        })
+        const exact = matches.filter((m) => m.exact)
+        const hit = exact[0]
+        const ambiguous = exact.length > 1 || (hit && matches.some((m) => m !== hit && m.prefixEnd > hit.end))
+        if (hit && !ambiguous) return { target: hit.target, prompt: mentionRemainder(text, hit.end) }
+        const error = ambiguous ? 'Ambiguous @target — choose a suggestion.'
+          : matches.length ? 'Choose an @target from the suggestions.' : 'Unknown @target — check the name.'
+        return { error, matches }
       }
       function renderMentionChip() {
         const chip = $('mentionChip')
@@ -1220,24 +1259,31 @@
           return
         }
         chip.hidden = false
+        chip.classList.toggle('low', !!mention.error)
+        $('mentionChipClear').hidden = !mention.target
         const text = $('mentionChipText')
+        if (mention.error) {
+          text.textContent = mention.error
+          return
+        }
         text.replaceChildren()
         const at = document.createElement('span')
         at.className = 'at'
-        at.textContent = '@' + mention.label
+        at.textContent = '@' + mention.target.label
         text.appendChild(at)
-        const prompt = mention.prompt || ''
+        const prompt = mention.prompt
         text.appendChild(document.createTextNode(prompt ? ' · “' + prompt.slice(0, 60) + (prompt.length > 60 ? '…' : '') + '”' : ' · prompt is empty'))
       }
       function renderMentionPop() {
         const pop = $('mentionPop')
-        if (!mentionOpen || !mentionMatches.length) {
+        if (!mentionOpen) {
           pop.hidden = true
           return
         }
         const list = $('mentionList')
         list.replaceChildren()
-        mentionMatches.forEach((c, i) => {
+        mention.matches.forEach((match, i) => {
+          const c = match.target
           const row = document.createElement('button')
           row.type = 'button'
           row.className = 'pickRow' + (i === mentionIndex ? ' sel' : '')
@@ -1246,60 +1292,44 @@
           label.textContent = '@' + c.names[0]
           const kind = document.createElement('span')
           kind.className = 'muted xs'
-          kind.textContent = c.kind
+          const key = normalizeTargetName(c.names[0])
+          const duplicate = mention.matches.some(({ target }) =>
+            target.value !== c.value && target.kind === c.kind && normalizeTargetName(target.names[0]) === key)
+          kind.textContent = duplicate ? c.kind + ' · ' + c.value.slice(c.kind.length + 1) : c.kind
           row.append(label, kind)
           row.addEventListener('mousedown', (e) => {
             e.preventDefault()
-            acceptMention(c)
+            acceptMention(match)
           })
           list.appendChild(row)
         })
         pop.hidden = false
       }
       function syncMention() {
-        const raw = $('prompt').value
-        const p = parseMention(raw)
-        if (!p) {
-          mention = null
-          mentionOpen = false
-          mentionMatches = []
-          renderMentionChip()
-          renderMentionPop()
-          return
-        }
-        const resolved = resolveMention(raw)
-        if (resolved) {
-          mention = resolved
-          mentionOpen = false
-          mentionMatches = []
-        } else {
-          mention = null
-          const q = normalizeTargetName(p.token)
-          mentionMatches = mentionCandidates().filter((c) => !q || c.names.some((n) => normalizeTargetName(n).includes(q)))
-          mentionIndex = 0
-          mentionOpen = mentionMatches.length > 0
-        }
+        mention = resolveMention($('prompt').value)
+        const count = mention?.matches?.length || 0
+        mentionIndex = count === 1 ? 0 : -1
+        mentionOpen = count > 0
         renderMentionChip()
         renderMentionPop()
-      }
-      function acceptMention(c) {
-        const p = parseMention($('prompt').value)
-        if (!p) return
-        $('prompt').value = '@' + c.names[0] + ' ' + p.rest
-        mentionOpen = false
-        syncMention()
         syncDispatchBtn()
-        $('prompt').focus()
+      }
+      function acceptMention({ target, end }) {
+        const input = $('prompt')
+        const suffix = input.value.trimStart().slice(end) || ' '
+        const prefix = '@' + target.names[0].replace(/\s+/g, ' ').trim()
+        mentionSelection = { value: target.value, prefix }
+        input.value = prefix + suffix
+        syncMention()
+        input.focus()
+        input.setSelectionRange(prefix.length + 1, prefix.length + 1)
       }
       function stripMention() {
-        if (!mention) return
-        $('prompt').value = mention.prompt || ''
-        mention = null
-        mentionOpen = false
-        mentionMatches = []
-        renderMentionChip()
-        renderMentionPop()
-        syncDispatchBtn()
+        if (!mention?.target) return
+        $('prompt').value = mention.prompt
+        mentionSelection = null
+        syncMention()
+        scheduleClassify()
         $('prompt').focus()
       }
 
@@ -1358,7 +1388,7 @@
       }
       async function classifyRoute() {
         const text = $('prompt').value.trim()
-        if (routeMode !== 'auto' || parseMention($('prompt').value)) { clearRoute(); return }
+        if (routeMode !== 'auto' || text.startsWith('@')) { clearRoute(); return }
         if (text.length < 3) { clearRoute(); return }
         const seq = ++classifySeq
         try {
@@ -1379,6 +1409,7 @@
       }
       function scheduleClassify() {
         clearTimeout(routeTimer)
+        if ($('prompt').value.trimStart().startsWith('@')) { invalidateRoute(); return }
         routeTimer = setTimeout(() => { void classifyRoute() }, 300)
       }
 
@@ -1645,32 +1676,46 @@
       }
 
       async function dispatch() {
-        const rawText = $('prompt').value.trim()
+        const draft = $('prompt').value
+        const rawText = draft.trim()
         if (!rawText || busy) return
         const auto = routeMode === 'auto'
-        const explicit = resolveMention($('prompt').value) || (mention && mention.token ? mention : null)
+        const explicit = resolveMention(draft)
+        if (explicit && (!explicit.target || !explicit.prompt.trim())) return
         // An explicit @target is resolved locally: no classifier call at all.
-        if (!explicit && auto && (!routeTarget || routeTarget.text !== rawText)) await classifyRoute()
+        if (!explicit && auto && (!routeTarget || routeTarget.text !== rawText)) {
+          await classifyRoute()
+          if (busy || routeMode !== 'auto' || $('prompt').value !== draft) return
+        }
         let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
         let existingWid = ''
         if (explicit) {
-          effPrompt = explicit.prompt || rawText
-          if (explicit.value === 'floating') effMode = 'floating'
-          else if (explicit.value.startsWith('bot:')) {
+          const value = explicit.target.value
+          effPrompt = explicit.prompt
+          if (value === 'floating') effMode = 'floating'
+          else if (value.startsWith('bot:')) {
             effMode = 'bot'
-            effBotId = explicit.value.slice(4)
-          } else if (explicit.value.startsWith('project:')) {
+            effBotId = value.slice(4)
+          } else if (value.startsWith('project:')) {
             effMode = 'worktree'
-            effProjectId = explicit.value.slice(8)
-          } else if (explicit.value === 'current') {
-            effMode = 'worktree'
-            existingWid = currentWorkspaceId || ''
-            if (!existingWid) {
+            effProjectId = value.slice(8)
+          } else if (value === 'current') {
+            let context
+            try {
+              context = await orca.plugin.request('worktrees.get')
+            } catch (e) {
+              setError(e && e.message ? e.message : String(e))
+              return
+            }
+            if (busy || $('prompt').value !== draft || resolveMention(draft)?.target?.value !== value) return
+            const row = (context.worktrees || []).find((w) => w.id === context.currentWorkspaceId)
+            if (!row) {
               setError('No focused workspace to route to — open a worktree first.')
               return
             }
-            const row = worktrees.find((w) => w.id === existingWid)
-            if (row && row.projectId) effProjectId = row.projectId
+            effMode = 'worktree'
+            existingWid = row.id
+            if (row.projectId) effProjectId = row.projectId
           }
         } else if (auto && routeTarget && routeTarget.text === rawText) {
           const v = routeTarget.value
@@ -1691,7 +1736,7 @@
           if (effProjectId === sel.projectId) existingWid = existingWorktreeId
         }
         // Only a deliberate target choice should teach the classifier.
-        if ((!auto || explicit) && lastClassification && lastClassification.text === rawText && lastClassification.value) {
+        if (!auto && !explicit && lastClassification && lastClassification.text === rawText && lastClassification.value) {
           const usedValue = effMode === 'floating' ? 'floating' : effMode === 'bot' ? 'bot:' + effBotId : 'project:' + effProjectId
           if (usedValue !== lastClassification.value) {
             void orca.plugin.request('route.correct', { text: rawText, targetValue: usedValue, classifiedValue: lastClassification.value }).catch(() => {})
@@ -1723,10 +1768,7 @@
           $('prompt').value = ''
           attachments = []
           clearRoute()
-          mention = null
-          mentionOpen = false
-          renderMentionChip()
-          renderMentionPop()
+          syncMention()
           lastClassification = null
           renderAttChips()
           renderJobs()
@@ -1756,6 +1798,7 @@
           const s = selectedTarget()
           if (!s && projects[0]) sel = { mode: 'worktree', projectId: projects[0].id, botId: sel.botId }
           setError('')
+          syncMention()
           renderAgents()
           renderTarget()
           renderBrowse()
@@ -1797,13 +1840,37 @@
         $('modelFilter').addEventListener('input', renderModels)
         $('reasonSelect').addEventListener('change', (e) => { effort = e.target.value; saveSel(); renderModels() })
         const promptEl = $('prompt')
-        promptEl.addEventListener('input', () => { syncDispatchBtn(); scheduleClassify() })
+        $('mentionChipClear').addEventListener('click', stripMention)
+        promptEl.addEventListener('input', () => { syncMention(); scheduleClassify() })
         promptEl.addEventListener('keydown', (e) => {
-          if (e.key !== 'Enter' || e.isComposing) return
-          if (mentionOpen) return
-          if (e.shiftKey && !e.metaKey && !e.ctrlKey) return
+          if (e.isComposing) return
+          const enter = e.key === 'Enter' && (!e.shiftKey || e.metaKey || e.ctrlKey)
+          if (mentionOpen) {
+            const matches = mention.matches
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault()
+              const down = e.key === 'ArrowDown'
+              const count = matches.length
+              if (mentionIndex < 0) mentionIndex = down ? 0 : count - 1
+              else mentionIndex = (mentionIndex + (down ? 1 : -1) + count) % count
+              renderMentionPop()
+              return
+            }
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              mentionOpen = false
+              renderMentionPop()
+              return
+            }
+            if ((enter || (e.key === 'Tab' && !e.shiftKey)) && mentionIndex >= 0) {
+              e.preventDefault()
+              if (!e.repeat) acceptMention(matches[mentionIndex])
+              return
+            }
+          }
+          if (!enter) return
           e.preventDefault()
-          void dispatch()
+          if (!e.repeat) void dispatch()
         })
         promptEl.addEventListener('paste', (e) => {
           const files = Array.from((e.clipboardData && e.clipboardData.files) || []).filter((f) => f.type.startsWith('image/'))
@@ -1888,25 +1955,6 @@
         })
         $('clearFailedBtn').addEventListener('click', () => { void clearJobs('failed') })
         $('clearAllBtn').addEventListener('click', () => { void clearJobs('all') })
-        // Inline @target autocomplete.
-        $('mentionChipClear').addEventListener('click', () => { stripMention() })
-        promptEl.addEventListener('input', () => { syncMention() })
-        promptEl.addEventListener('keydown', (e) => {
-          if (!mentionOpen || !mentionMatches.length) return
-          if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-            e.preventDefault()
-            const d = e.key === 'ArrowDown' ? 1 : -1
-            mentionIndex = (mentionIndex + d + mentionMatches.length) % mentionMatches.length
-            renderMentionPop()
-          } else if (e.key === 'Tab' || (e.key === 'Enter' && mentionOpen)) {
-            e.preventDefault()
-            acceptMention(mentionMatches[mentionIndex])
-          } else if (e.key === 'Escape') {
-            e.preventDefault()
-            mentionOpen = false
-            renderMentionPop()
-          }
-        })
         try {
           orca.plugin.on('target.cycle', ({ dir }) => cycleTarget(dir))
         } catch {}
