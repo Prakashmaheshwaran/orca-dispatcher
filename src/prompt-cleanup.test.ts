@@ -76,21 +76,19 @@ for (const provider of ['openai', 'jev']) {
     }
 
     try {
-      const worker = await mountWorker(main, {
-        host: mockHost({
-          settings: {
-            routerProvider: provider,
-            routerModel: 'fixture',
-            routerBaseUrl: 'https://router.invalid',
-            routerMinConfidence: 0.6,
-            cleanupProvider: 'openai',
-            cleanupModel: 'fixture',
-            cleanupBaseUrl: 'https://cleanup.invalid'
-          },
-          secrets: { routerApiKey: 'route-fixture', cleanupApiKey: 'cleanup-fixture' }
-        })
-      })
+      const worker = await mountWorker(main, { host: mockHost({}) })
       try {
+        await worker.request('router.config.set', {
+          provider,
+          model: 'fixture',
+          baseUrl: 'https://router.invalid',
+          threshold: 0.6,
+          apiKey: 'route-fixture',
+          cleanupProvider: 'openai',
+          cleanupModel: 'fixture',
+          cleanupBaseUrl: 'https://cleanup.invalid',
+          cleanupApiKey: 'cleanup-fixture'
+        })
         for (const [text, proposed, expected = text, selected = 'floating'] of cases) {
           target = selected
           cleanedPrompt = proposed
