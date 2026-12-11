@@ -70,7 +70,9 @@ itself.
   (the Classifier section is hidden). In Auto route the manual selectors
   hide instead — the classifier picks the target (chip shows it with
   confidence) and dispatch uses your default harness + default model.
-  Any manual pick or `Ctrl+E` cycle switches back to Manual.
+  When classification is unavailable or below the confidence threshold,
+  dispatch falls back to the Floating window. Any manual pick or
+  `Ctrl+E` cycle switches back to Manual.
 - **Existing worktrees:** in Manual, a worktree target offers **New
   worktree** or **Existing worktree** (a project dropdown plus a
   **Current workspace** shortcut). Existing launches use
@@ -104,7 +106,8 @@ Environment variables still work as a fallback (UI settings win):
 `ORCA_ROUTER_MODEL` (default `jev-1.14.0`), `ORCA_ROUTER_BASE_URL`,
 `ORCA_ROUTER_MIN_CONFIDENCE` (default `0.6`),
 `ORCA_ROUTER_TIMEOUT_SEC` (default `2.5`). Without a key the router
-reports unavailable and the panel falls back to manual selection silently.
+reports unavailable and Auto-route dispatch falls back to the Floating
+window silently.
 Your task text is sent to the provider for classification; set the
 provider to `off` to disable.
 

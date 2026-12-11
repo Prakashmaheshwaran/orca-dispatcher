@@ -1003,7 +1003,7 @@
         } catch {}
       }
       function syncDispatchBtn() {
-        const canRoute = !!selectedTarget() || !!mention || !!resolveMention($('prompt').value)
+        const canRoute = routeMode === 'auto' || !!selectedTarget() || !!mention || !!resolveMention($('prompt').value)
         $('dispatchBtn').disabled = busy || !canRoute || !$('prompt').value.trim()
       }
       function renderAttChips() {
@@ -1172,6 +1172,7 @@
         renderModeSeg()
         if (routeMode === 'manual') { clearRoute(); renderTarget() }
         else { renderAutoSummary(); scheduleClassify() }
+        syncDispatchBtn()
       }
       function renderModeSeg() {
         $('modeManualBtn').classList.toggle('active', routeMode === 'manual')
@@ -1195,9 +1196,7 @@
           else if (v.startsWith('bot:')) el.textContent = 'Bot · ' + (routeTarget.label || 'bot') + ' — replies land in its Home chat'
           else el.textContent = 'Project · ' + (routeTarget.label || 'project')
         } else {
-          const s = selectedTarget()
-          const fb = !s ? 'no target' : s.type === 'bot' ? 'Bot · ' + s.bot.name : s.type === 'floating' ? 'Floating window' : s.project.displayName
-          el.textContent = 'Auto route — start typing to classify (fallback: ' + fb + ')'
+          el.textContent = 'Auto route — start typing to classify (fallback: Floating window)'
         }
       }
       function showRouteChip(data, low) {
@@ -1341,9 +1340,7 @@
         if (!explicit && auto && (!routeTarget || routeTarget.text !== rawText)) await classifyRoute()
         let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
         let existingWid = ''
-        let routedByMention = false
         if (explicit) {
-          routedByMention = true
           effPrompt = explicit.prompt || rawText
           if (explicit.value === 'floating') effMode = 'floating'
           else if (explicit.value.startsWith('bot:')) {
@@ -1368,17 +1365,20 @@
           else if (v.startsWith('bot:')) { effMode = 'bot'; effBotId = v.slice(4) }
           else if (v.startsWith('project:')) { effMode = 'worktree'; effProjectId = v.slice(8) }
           effPrompt = routeTarget.cleanedPrompt || rawText
+        } else if (auto) {
+          effMode = 'floating'
+        } else if (!selectedTarget()) {
+          return
         }
-        if (!selectedTarget() && !routeTarget && !explicit) return
-        if (!routedByMention && routeMode === 'manual' && effMode === 'worktree' && worktreeMode === 'existing') {
+        if (!explicit && !auto && effMode === 'worktree' && worktreeMode === 'existing') {
           if (!existingWorktreeId) {
             setError('Pick an existing worktree, or switch back to New worktree.')
             return
           }
           if (effProjectId === sel.projectId) existingWid = existingWorktreeId
         }
-        // Manual overrides teach the classifier, for every target kind.
-        if (lastClassification && lastClassification.text === rawText && lastClassification.value) {
+        // Only a deliberate target choice should teach the classifier.
+        if ((!auto || explicit) && lastClassification && lastClassification.text === rawText && lastClassification.value) {
           const usedValue = effMode === 'floating' ? 'floating' : effMode === 'bot' ? 'bot:' + effBotId : 'project:' + effProjectId
           if (usedValue !== lastClassification.value) {
             void orca.plugin.request('route.correct', { text: rawText, targetValue: usedValue, classifiedValue: lastClassification.value }).catch(() => {})
