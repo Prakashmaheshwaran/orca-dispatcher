@@ -2,6 +2,15 @@ import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import type { TestContext } from 'node:test'
 import { assert } from 'orca/testing'
+import { captureOrcaCli, serverKey } from '../orca-cli'
+
+export function fixtureServer(environment = 'local', pairingRevision: number | null = null) {
+  return { ...captureOrcaCli().localServer, environment, pairingRevision }
+}
+
+export function scopedBotHomes(homes: Record<string, string>, server = fixtureServer()) {
+  return { botHomesByServer: { [serverKey(server)]: homes } }
+}
 
 export function mockOrcaCli(
   t: TestContext, results: Record<string, unknown>,

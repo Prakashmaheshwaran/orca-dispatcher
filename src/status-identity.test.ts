@@ -1,8 +1,8 @@
 import { test, type TestContext } from 'node:test'
 import type { HostResult, PluginEvents } from 'orca/host'
-import { assert, mockHost, mountWorker } from 'orca/testing'
+import { assert, mockHost, mountWorker, type MockHostOptions } from 'orca/testing'
 import type { DispatchJob } from './protocol'
-import { mockOrcaCli } from './test/cli-fixture'
+import { fixtureServer, mockOrcaCli } from './test/cli-fixture'
 import { mountPanel } from './test/panel-fixture'
 import * as main from './worker'
 
@@ -21,6 +21,10 @@ function savedJob(id: string, worktreeId: string, overrides: Partial<DispatchJob
     worktreeId, surface: 'terminal', handle: 'term_' + id, liveState: null, liveOutcome: null,
     ...overrides
   }
+}
+
+function onLocalServer<T extends object>(job: T) {
+  return { ...job, cliServer: fixtureServer() }
 }
 
 function completed(overrides: Partial<StatusEvent> = {}): StatusEvent {
@@ -75,7 +79,7 @@ test('terminal events only update the exact job in a shared worktree', async (t)
   const b = savedJob('worktree-b', shared)
   const host = mockHost({
     settings: { routerProvider: 'off' },
-    storage: { jobs: [a, b] },
+    storage: { jobs: [a, b].map(onLocalServer) },
     results: { 'agents.list': { agents: [] }, 'notifications.show': { delivered: true } }
   })
   let receive: ((payload: StatusEvent) => void | Promise<void>) | undefined
@@ -118,7 +122,7 @@ test('terminal events only update the exact job in a shared worktree', async (t)
   panel.deliverPosts()
   const updated = { ...a, liveState: 'done', liveOutcome: 'success', liveRecipient: a.handle }
   assert.deepEqual((await worker.request('jobs.get')).jobs, [updated, b])
-  assert.deepEqual(host.data().storage.jobs, [updated, b])
+  assert.deepEqual(host.data().storage.jobs, [updated, b].map(onLocalServer))
   assert.deepEqual(badges(panel), { [a.name]: 'done', [b.name]: 'dispatched' })
   assert.deepEqual(host.callsOf('notifications.show'), [{ title: `Dispatcher — ${a.name} finished`, body: a.prompt }])
 })
@@ -137,7 +141,7 @@ test('polls each terminal workspace once and ignores aggregate, partial and fore
     [floating, [agentStatus('term_unrelated_floating', 'done', d.handle!), agentStatus(null, 'done')]]
   ])
   const host = mockHost({
-    storage: { jobs },
+    storage: { jobs: jobs.map(onLocalServer) },
     results: {
       'workspace.list': { workspaces: [workspaceStatus(shared), workspaceStatus(floating)], truncated: false },
       'agents.list': (params?: { workspaceId?: string }) => ({ agents: catalogs.get(params?.workspaceId ?? '') ?? [] }),
@@ -161,7 +165,7 @@ test('polls each terminal workspace once and ignores aggregate, partial and fore
     { ...c, liveState: 'waiting', liveRecipient: c.handle }, d, noRecipient
   ]
   assert.deepEqual((await worker.request('jobs.get')).jobs, expected)
-  assert.deepEqual(host.data().storage.jobs, expected)
+  assert.deepEqual(host.data().storage.jobs, expected.map(onLocalServer))
   assert.deepEqual(host.callsOf('agents.list'), [...scopes, ...scopes])
   assert.deepEqual(host.callsOf('workspace.list'), [])
   assert.deepEqual(host.callsOf('notifications.show'), [
@@ -177,7 +181,7 @@ test('older hosts can reconcile exact terminal IDs from their focused workspace'
   const earlier = savedJob('earlier-job', shared, { handle: 'term_shared' })
   const later = savedJob('later-job', shared, { handle: 'term_shared' })
   const host = mockHost({
-    storage: { jobs: [focused, outside, earlier, later] },
+    storage: { jobs: [focused, outside, earlier, later].map(onLocalServer) },
     results: {
       'agents.list': { agents: [agentStatus(focused.handle!, 'working'), agentStatus('term_shared', 'done')] },
       'notifications.show': { delivered: true }
@@ -239,7 +243,8 @@ test('floating chat status after restart uses the stored Orca address, never a p
     'notifications.show': { delivered: true }
   }
   const settings = { routerProvider: 'off' }
-  const first = await mountWorker(main, { host: mockHost({ storage: { jobs: [terminal] }, results, settings }) })
+  const firstHost = mockHost({ storage: { jobs: [onLocalServer(terminal)] }, results, settings })
+  const first = await mountWorker(main, { host: firstHost })
   const firstPanel = await mountPanel(first)
   await firstPanel.settle()
   for (const prompt of prompts) {
@@ -252,7 +257,8 @@ test('floating chat status after restart uses the stored Orca address, never a p
     addresses.map((address) => [address, 'structured', 'dispatched']))
   await first.deactivate()
 
-  const host = mockHost({ storage: { jobs }, results, settings })
+  const storage = structuredClone(firstHost.data().storage) as NonNullable<MockHostOptions['storage']>
+  const host = mockHost({ storage, results, settings })
   const worker = await mountWorker(main, { host })
   t.after(() => worker.deactivate())
   const panel = await mountPanel(worker)
@@ -286,7 +292,7 @@ test('restart retains verified badges and discards legacy workspace-only status'
   const a = savedJob('verified', shared)
   const b = savedJob('legacy', shared, { liveState: 'done', liveOutcome: 'success' })
   const host = mockHost({
-    storage: { jobs: [a, b] },
+    storage: { jobs: [onLocalServer(a), b] },
     results: { 'agents.list': { agents: [] }, 'notifications.show': { delivered: true } }
   })
   const first = await mountWorker(main, { host })
@@ -299,6 +305,6 @@ test('restart retains verified badges and discards legacy workspace-only status'
   t.after(() => reopened.deactivate())
   const matched = { ...a, liveState: 'done', liveOutcome: 'success', liveRecipient: a.handle }
   assert.deepEqual((await reopened.request('jobs.get')).jobs, [matched, unverified])
-  assert.deepEqual(host.data().storage.jobs, [matched, unverified])
+  assert.deepEqual(host.data().storage.jobs, [onLocalServer(matched), unverified])
   assert.deepEqual(host.callsOf('notifications.show'), [{ title: `Dispatcher — ${a.name} finished`, body: a.prompt }])
 })

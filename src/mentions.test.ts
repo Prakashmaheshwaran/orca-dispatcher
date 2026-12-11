@@ -8,6 +8,7 @@ import { createContext, runInContext } from 'node:vm'
 import { assert, mockHost, mountWorker } from 'orca/testing'
 import type { DispatchInput } from './protocol'
 import * as main from './worker'
+import { scopedBotHomes } from './test/cli-fixture'
 
 // The real HTML panel handlers run against these elements and the real worker requests.
 class Element extends EventTarget {
@@ -88,7 +89,7 @@ async function mountPanel(t: TestContext, currentWorkspaceId: string | null = cu
 
   const selection = new Map<string, unknown>([['od.selection', { projectId: manual.id }]])
   const host = mockHost({
-    storage: { botHomes: { [bot.id]: botSession } },
+    storage: scopedBotHomes({ [bot.id]: botSession }),
     results: {
       'workspace.list': () => ({ workspaces: [current], truncated: false }),
       'workspace.readContext': () => currentWorkspaceId

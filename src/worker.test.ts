@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { assert, mockHost, mountWorker } from 'orca/testing'
-import { mockOrcaCli } from './test/cli-fixture'
+import { fixtureServer, mockOrcaCli } from './test/cli-fixture'
 import * as main from './worker'
 
 const demo = { id: 'github:fixture/demo', displayName: 'Demo' }
@@ -138,6 +138,7 @@ function storedJob(over: Record<string, unknown> = {}): any {
     liveOutcome: null,
     botChatId: null,
     existingWorktree: false,
+    cliServer: fixtureServer(),
     ...over
   }
 }

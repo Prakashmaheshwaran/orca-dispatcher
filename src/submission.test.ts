@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test'
 import { assert, mockHost, mountWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { DispatchJob } from './protocol'
+import { fixtureServer } from './test/cli-fixture'
 import { mountPanel } from './test/panel-fixture'
 import * as main from './worker'
 
@@ -180,7 +181,7 @@ test('follow-up click and Enter share one send and show unknown delivery after a
     worktreeId: 'global-floating-terminal', surface: 'structured',
     handle: 'orca_session_id:11111111-1111-4111-8111-111111111111'
   }
-  const worker = await mountWorker(main, { host: mockHost({ storage: { jobs: [job] } }) })
+  const worker = await mountWorker(main, { host: mockHost({ storage: { jobs: [{ ...job, cliServer: fixtureServer() }] } }) })
   t.after(() => worker.deactivate())
   const panel = await mountPanel(worker)
   panel.rowAction('Follow-up').emit('click')
@@ -360,7 +361,7 @@ for (const status of ['dispatched', 'failed']) {
       projectName: null, botName: null, agent: agentId, modelLabel: null, effort: null, note: null,
       error: status === 'failed' ? 'fixture launch failure' : null, worktreeId: 'global-floating-terminal'
     }
-    const worker = await mountWorker(main, { host: mockHost({ storage: { jobs: [saved] } }) })
+    const worker = await mountWorker(main, { host: mockHost({ storage: { jobs: [{ ...saved, cliServer: fixtureServer() }] } }) })
     t.after(() => worker.deactivate())
     const panel = await mountPanel(worker, {
       async beforeRequest(name) {

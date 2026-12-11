@@ -3,6 +3,8 @@ import { syncBuiltinESMExports } from 'node:module'
 import { test, type TestContext } from 'node:test'
 import { assert, mockHost, mountWorker, type MockHostOptions } from 'orca/testing'
 import type { DispatchJob } from './protocol'
+import { serverKey, type OrcaServer } from './orca-cli'
+import { fixtureServer, scopedBotHomes } from './test/cli-fixture'
 import * as main from './worker'
 
 const sessionA = '11111111-1111-4111-8111-111111111111'
@@ -12,7 +14,7 @@ const addressB = 'orca_session_id:' + sessionB
 const terminal = 'term_33333333-3333-4333-8333-333333333333'
 const text = 'Please continue'
 
-function storedJob(fields: Partial<DispatchJob> = {}): DispatchJob {
+function storedJob(fields: Partial<DispatchJob> = {}): DispatchJob & { cliServer: OrcaServer } {
   return {
     id: 'job-1',
     name: 'test-job',
@@ -31,6 +33,7 @@ function storedJob(fields: Partial<DispatchJob> = {}): DispatchJob {
     existingWorktree: true,
     handle: null,
     surface: 'structured',
+    cliServer: fixtureServer(),
     ...fields
   }
 }
@@ -131,12 +134,13 @@ test('a saved launch tab ID still sends to the exact project chat', async (t) =>
 
 test('a recorded terminal gets the handoff even when the message starts with a flag', async (t) => {
   const jobs = [storedJob({ surface: 'terminal', handle: terminal })]
-  const { worker, calls } = await cliFixture(t, { jobs }, chatCli([sessionB]))
+  const { worker, calls } = await cliFixture(t, { jobs }, (args) =>
+    args[0] === 'orchestration' ? ok({ message: { id: 'msg_fixture', to_handle: terminal } }) : chatCli([sessionB])(args))
   const flagText = '--to=' + addressB
 
   assert.deepEqual(await worker.request('job.followup', { id: 'job-1', text: flagText }), { ok: true, via: 'terminal handoff' })
   assert.deepEqual(calls, [
-    ['orchestration', 'send', '--to', terminal, '--type', 'handoff', '--subject=test-job', '--body=' + flagText, '--json']
+    ['orchestration', 'send', '--to', terminal, '--type', 'handoff', '--subject=test-job', '--body=' + flagText, '--full', '--json']
   ])
 })
 
@@ -144,7 +148,7 @@ test('a missing bot chat never falls back to the bot’s current Home', async (t
   const jobs = [storedJob({
     mode: 'bot', surface: 'home-chat', botId: 'fixture-bot', botName: 'Fixture bot', botChatId: addressA
   })]
-  const { worker, calls } = await cliFixture(t, { jobs, botHomes: { 'fixture-bot': sessionB } }, (args) => {
+  const { worker, calls } = await cliFixture(t, { jobs, ...scopedBotHomes({ 'fixture-bot': sessionB }) }, (args) => {
     if (args[0] === 'agent' && args[1] === 'show') return ok({ places: [{ workspace: 'Fixture bot' }] })
     return chatCli([sessionB])(args)
   })
@@ -174,7 +178,9 @@ test('opening an unbound legacy handoff does not record a follow-up recipient', 
 test('a new bot handoff records the receipt’s exact chat for follow-ups', async (t) => {
   const botId = 'fixture-bot'
   const botName = 'Fixture bot'
-  const { worker, calls } = await cliFixture(t, { botHomes: { [botId]: sessionB }, dispatcherHandle: terminal }, (args) => {
+  const { worker, calls } = await cliFixture(t, {
+    ...scopedBotHomes({ [botId]: sessionB }), dispatcherHandlesByServer: { [serverKey(fixtureServer())]: terminal }
+  }, (args) => {
     if (args[0] === 'bot' && args[1] === 'list') return ok({ bots: [{ id: botId, name: botName, agent: 'opencode' }] })
     if (args[0] === 'agent' && args[1] === 'show') return ok({ places: [{ workspace: botName }] })
     if (args[0] === 'terminal' && args[1] === 'show') return ok({ terminal: { handle: terminal } })

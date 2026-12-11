@@ -79,6 +79,8 @@ export type DispatchJob = {
 export type DispatchInput = {
   /** One ID per intentional submission. Replays return the accepted job while it is in history. */
   submissionId?: string
+  /** Retry or clone using the recorded job's Orca server. */
+  sourceJobId?: string
   mode: string
   projectId?: string
   botId?: string

@@ -5,6 +5,7 @@ import { test, type TestContext } from 'node:test'
 import { assert, mockHost, mountWorker, type MockHostOptions, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { DispatchJob } from './protocol'
+import { fixtureServer, scopedBotHomes } from './test/cli-fixture'
 import { mountPanel } from './test/panel-fixture'
 import * as main from './worker'
 
@@ -18,6 +19,7 @@ const requestId = 'd4a46383-48a7-4c7e-9ada-f447a6b6a89f'
 const operationId = '1787600000000-deadbeef000000000000000000000000'
 const bot = { id: 'fixture-bot', name: 'Fixture bot', chats: { count: 2 } }
 const dispatcher = 'term_recovery_dispatcher'
+const pairedHost = 'fixture-host'
 const input = { mode: 'worktree', projectId, prompt: 'Check the staging queue', submissionId: 'fixture-submission' }
 const gatedTest = { timeout: 5000 }
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve))
@@ -44,10 +46,10 @@ const handoff = { message: { id: 'msg_fixture', to_handle: address } }
 const lookup = (method: string, receipt: unknown) => ({ requestId, method, state: 'completed', receipt })
 
 function recordCli(t: TestContext, respond: (args: string[]) => object | Promise<object> = (args) =>
-  assert.fail('Unexpected fixture CLI action: ' + args.join(' '))) {
+  assert.fail('Unexpected fixture CLI action: ' + args.join(' ')), pairing = { revision: 1 }) {
   const env = {
     ORCA_CLI_COMMAND: './recovery-fixture-only', ORCA_DISPATCH_FROM: dispatcher,
-    ORCA_ENVIRONMENT: 'fixture-host', ORCA_TERMINAL_HANDLE: 'term_fixture_caller'
+    ORCA_ENVIRONMENT: pairedHost, ORCA_TERMINAL_HANDLE: 'term_fixture_caller'
   }
   const old = Object.entries(env).map(([key]) => [key, process.env[key]] as const)
   Object.assign(process.env, env)
@@ -69,7 +71,11 @@ function recordCli(t: TestContext, respond: (args: string[]) => object | Promise
   ) => {
     assert.equal(file, env.ORCA_CLI_COMMAND)
     const command = args.slice(0, 2).join(' ')
-    if (Object.hasOwn(catalogs, command)) callback(null, JSON.stringify(ok(catalogs[command])), '')
+    if (command === 'environment show') {
+      callback(null, JSON.stringify(ok({ environment: {
+        id: args[2].slice('--environment='.length), pairingRevision: pairing.revision
+      } })), '')
+    } else if (Object.hasOwn(catalogs, command)) callback(null, JSON.stringify(ok(catalogs[command])), '')
     else {
       calls.push({ args, host: options.env.ORCA_ENVIRONMENT, caller: options.env.ORCA_TERMINAL_HANDLE })
       void Promise.resolve(respond(args)).then((reply) => {
@@ -313,13 +319,14 @@ test('restart only reads a lost handoff receipt and ignores incomplete or unrela
   assert.deepEqual(await settledJobs(resumed.worker), [])
   assert.deepEqual(resumed.worker.posts.map(({ payload }) => payload), [{ jobs: [] }])
   assert.equal(calls.filter(({ args }) => args[1] === 'send').length, 1)
-  assert.ok(calls.every(({ host, caller }) => host === undefined && caller === undefined))
+  assert.ok(calls.every(({ host, caller }) => host === pairedHost && caller === undefined))
 })
 
-test('startup uses only a matching Home send receipt on its original host and caller', gatedTest, async (t) => {
+test('startup uses only a matching Home send receipt through the original pairing', gatedTest, async (t) => {
   const replay = pause(t)
   const accepted = { status: 'accepted', receipt: { requestId, orcaSessionId: session } }
   let receipt: object = accepted
+  const pairing = { revision: 1 }
   const calls = recordCli(t, async (args) => {
     if (args[0] === 'agent' && args[1] === 'send') {
       if (args.includes('--retry-request')) await replay.hold()
@@ -327,8 +334,8 @@ test('startup uses only a matching Home send receipt on its original host and ca
     }
     assert.deepEqual(args, ['orchestration', 'request-show', '--request', requestId, '--json'])
     return ok(lookup('agent.send', receipt))
-  })
-  const first = await mount(t, { storage: { botHomes: { [bot.id]: session } } })
+  }, pairing)
+  const first = await mount(t, { storage: scopedBotHomes({ [bot.id]: session }, fixtureServer(pairedHost, pairing.revision)) })
   await first.worker.request('dispatch.send', { mode: 'bot', botId: bot.id, prompt: input.prompt })
   await replay.entered
   assert.equal(first.saved[0].dispatchProgress?.requestId, requestId)
@@ -337,11 +344,12 @@ test('startup uses only a matching Home send receipt on its original host and ca
   replay.release()
 
   process.env.ORCA_ENVIRONMENT = 'other-fixture-host'
+  pairing.revision = 2
   const moved = await mount(t, { storage: structuredClone(storage) })
   assert.equal((await settledJobs(moved.worker))[0].status, 'unknown')
   await moved.stop()
-  assert.equal(calls.length, 2, 'a changed host must prevent the read')
-  process.env.ORCA_ENVIRONMENT = 'fixture-host'
+  assert.equal(calls.length, 2, 'a replaced pairing must prevent the read')
+  pairing.revision = 1
 
   for (const [result, expected] of [
     [{ ...accepted, receipt: { requestId, orcaSessionId: 'other-session' } }, 'unknown'],
@@ -359,14 +367,11 @@ test('startup uses only a matching Home send receipt on its original host and ca
   assert.deepEqual(calls.slice(0, 2).map(({ args }) => args.slice(0, 2)), [['agent', 'send'], ['agent', 'send']])
   assert.equal(calls.slice(2).length, 3)
   assert.ok(calls.slice(2).every(({ args }) => args[1] === 'request-show'))
-  assert.ok(calls.every(({ host, caller }) => host === 'fixture-host' && caller === 'term_fixture_caller'))
+  assert.ok(calls.every(({ host, caller }) => host === pairedHost && caller === undefined))
 })
 
 test('legacy dispatching rows become unknown and the panel can inspect, edit or delete them', async (t) => {
-  const calls = recordCli(t, (args) => {
-    assert.deepEqual(args, ['worktree', 'activate', '--worktree', 'id:' + worktreeId, '--json'])
-    return ok({})
-  })
+  const calls = recordCli(t)
   const known = {
     ...input, id: 'known', name: 'Known destination', status: 'dispatching', worktreeId,
     surface: 'structured', handle: address, liveState: 'working', createdAt: '2026-01-02T00:00:00Z'
@@ -396,11 +401,13 @@ test('legacy dispatching rows become unknown and the panel can inspect, edit or 
   assert.deepEqual(withTarget.children[1].children.map(({ textContent }) => textContent), ['Inspect', 'Edit', 'Delete'])
   assert.deepEqual(withoutTarget.children[1].children.map(({ textContent }) => textContent), ['Edit', 'Delete'])
   panel.rowAction('Inspect').emit('click')
+  await panel.settle()
+  assert.match(panel.element('errorBox').textContent, /no verified original Orca server/)
   panel.rowAction('Edit').emit('click')
   await panel.settle()
   assert.equal(panel.prompt.value, known.prompt)
   assert.deepEqual(panel.submissions(), [])
-  assert.equal(calls.length, 1)
+  assert.deepEqual(calls, [])
   panel.rowAction('Delete').emit('click')
   await panel.settle()
   assert.deepEqual((await settledJobs(resumed.worker)).map(({ id }) => id), [handleless.id])

@@ -1090,7 +1090,7 @@
       }
       function retryJob(j) {
         return runSubmission(async (submissionId) => {
-          const input = { mode: j.mode, prompt: j.prompt }
+          const input = { mode: j.mode, prompt: j.prompt, sourceJobId: j.id }
           if (j.agent) input.agent = j.agent
           if (j.mode === 'bot') {
             if (j.botId) input.botId = j.botId
