@@ -145,6 +145,8 @@ declare module 'orca' {
     'models.get': { input: { agent: string }; output: { models: ModelT[] } }
     'jobs.get': { output: { jobs: DispatchJob[] } }
     'dispatch.send': { input: DispatchInput; output: { job: DispatchJob } }
+    /** Wait for an in-flight acceptance and read the retained receipt without submitting work. */
+    'dispatch.receipt': { input: { submissionId: string }; output: { job: DispatchJob | null } }
     /** Open any dispatched job: worktree, floating chat or bot chat. */
     'job.open': { input: { id?: string; worktreeId?: string }; output: { ok: boolean } }
     /** Report which of the job's saved images are still available. */

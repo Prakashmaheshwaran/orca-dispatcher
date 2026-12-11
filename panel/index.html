@@ -494,6 +494,7 @@
       let targetCatalogRead = 0
       let attachments = []
       let activeSubmissionId = null
+      let unconfirmedSubmission = null
       let jobKindFilter = 'all', jobLimit = 15
       // Per-target (agent, model, effort) defaults, persisted in od.selection.
       let perTargetConfig = {}
@@ -1300,34 +1301,66 @@
         const ready = mention
           ? mention.target && mention.prompt.trim()
           : (routeMode === 'auto' || manualReady) && $('prompt').value.trim()
-        $('dispatchBtn').disabled = activeSubmissionId !== null || !ready || !attachmentsReady() || !!unavailable ||
-          modelSelectionUnavailable()
+        $('dispatchBtn').disabled = activeSubmissionId !== null || (!unconfirmedSubmission &&
+          (!ready || !attachmentsReady() || !!unavailable || modelSelectionUnavailable()))
       }
       async function runSubmission(submit) {
         if (activeSubmissionId !== null) return
-        const submissionId = crypto.getRandomValues(new Uint32Array(4)).join('-')
+        const submissionId = unconfirmedSubmission?.id ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
         activeSubmissionId = submissionId
         try {
           setError('')
           syncDispatchControls()
-          $('dispatchBtn').textContent = 'Dispatching…'
-          await submit(submissionId)
+          $('dispatchBtn').textContent = 'Submitting…'
+          if (unconfirmedSubmission) await checkSubmission()
+          else await submit(submissionId)
         } catch (e) {
           setError(e && e.message ? e.message : String(e))
         } finally {
           activeSubmissionId = null
-          $('dispatchBtn').textContent = 'Dispatch'
+          $('dispatchBtn').textContent = unconfirmedSubmission ? 'Check dispatch' : 'Dispatch'
           syncDispatchControls()
         }
       }
-      async function sendSubmission(submissionId, input) {
-        $('dispatchBtn').textContent = 'Dispatching…'
-        const { job } = await orca.plugin.request('dispatch.send', { ...input, submissionId })
+      function acceptSubmission(job, onAccepted) {
         // The jobs.updated event can deliver this job before the direct receipt.
         if (!jobs.some((j) => j.id === job.id)) {
           jobs = [job, ...jobs]
           renderJobs()
         }
+        onAccepted?.()
+      }
+      async function checkSubmission() {
+        const { id, onAccepted } = unconfirmedSubmission
+        $('dispatchBtn').textContent = 'Checking acceptance…'
+        const inHistory = () => jobs.find((job) => job.submissionId === id)
+        let job = inHistory()
+        if (!job) {
+          let receipt
+          try {
+            receipt = await orca.plugin.request('dispatch.receipt', { submissionId: id })
+          } catch {}
+          job = inHistory() ?? receipt?.job
+        }
+        if (job === undefined) {
+          setError('Could not confirm dispatch acceptance. Check dispatch before sending again.')
+          return
+        }
+        unconfirmedSubmission = null
+        if (job) acceptSubmission(job, onAccepted)
+        else setError('Dispatch was not accepted. You can try again.')
+      }
+      async function sendSubmission(submissionId, input, onAccepted) {
+        $('dispatchBtn').textContent = 'Submitting…'
+        let receipt
+        try {
+          receipt = await orca.plugin.request('dispatch.send', { ...input, submissionId })
+        } catch (e) {
+          if (!['timeout', 'cancelled', 'unavailable'].includes(e?.code) && e?.name !== 'AbortError') throw e
+          unconfirmedSubmission = { id: submissionId, onAccepted }
+          return checkSubmission()
+        }
+        acceptSubmission(receipt.job, onAccepted)
       }
       function renderAttChips() {
         const wrap = $('attChips')
@@ -1958,6 +1991,7 @@
       }
 
       function dispatch() {
+        if (unconfirmedSubmission) return runSubmission()
         const rawText = $('prompt').value
         if (!rawText.trim() || !attachmentsReady()) return
         const explicit = resolveMention(rawText)
@@ -2050,16 +2084,17 @@
             }
             input.projectId = context.projectId
           }
-          await sendSubmission(submissionId, input)
-          if (attachments !== submittedDraft) return
-          const sameDraft = draftRevision === submittedRevision && $('prompt').value === rawText
-          if (sameDraft || botContext === context) botContext = null
-          if (sameDraft) {
-            $('prompt').value = ''
-            invalidateRoute()
-            syncMention()
-          }
-          removeAttachments(submittedAttachments)
+          await sendSubmission(submissionId, input, () => {
+            if (attachments !== submittedDraft) return
+            const sameDraft = draftRevision === submittedRevision && $('prompt').value === rawText
+            if (sameDraft || botContext === context) botContext = null
+            if (sameDraft) {
+              $('prompt').value = ''
+              invalidateRoute()
+              syncMention()
+            }
+            removeAttachments(submittedAttachments)
+          })
         })
       }
       async function loadAll(refreshWorktrees = false) {
