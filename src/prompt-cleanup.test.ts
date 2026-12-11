@@ -98,6 +98,7 @@ for (const provider of ['openai', 'jev']) {
           if (text === addressedBody) {
             const receipt: any = await worker.request('dispatch.send', { mode: 'floating', prompt: out.cleanedPrompt })
             assert.equal(receipt.job.prompt, body)
+            await new Promise<void>((resolve) => setImmediate(resolve))
             assert.deepEqual(launches, [body])
           }
         }

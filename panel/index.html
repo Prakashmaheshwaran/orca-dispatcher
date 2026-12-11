@@ -225,6 +225,7 @@
       .showMoreBtn { width: 100%; margin-top: 6px; }
       .jobTitle { font-size: 13px; word-break: break-all; }
       .jobMeta { font-size: 11.5px; margin-top: 2px; color: color-mix(in srgb, currentColor 55%, transparent); }
+      .jobGuidance { font-size: 11.5px; margin-top: 4px; }
       .foot { margin-top: 14px; }
       .jobsHeadActions { display: flex; gap: 6px; align-items: center; }
       .xsBtn { padding: 3px 9px; font-size: 11.5px; border-radius: 8px; }
@@ -1201,14 +1202,27 @@
           meta.textContent = jobMeta(j)
           if (j.error) meta.title = j.error
           grow.append(title, meta)
+          const canOpen = jobCanOpen(j)
+          const unknown = j.status === 'unknown'
+          if (unknown) {
+            const guidance = document.createElement('div')
+            guidance.className = 'jobGuidance'
+            guidance.textContent = canOpen
+              ? 'Inspect the destination before sending again.'
+              : 'Check for the original dispatch in Orca before sending again.'
+            grow.appendChild(guidance)
+          }
           main.appendChild(grow)
-          if (jobCanOpen(j)) main.addEventListener('click', () => { void openJob(j) })
+          if (canOpen) main.addEventListener('click', () => { void openJob(j) })
           else main.addEventListener('click', () => editJob(j))
           row.appendChild(main)
           const actions = document.createElement('div')
           actions.className = 'jobActions'
           const failed = j.status === 'failed'
-          const unsettled = j.status === 'unknown' || j.status === 'dispatching'
+          const unsettled = unknown || j.status === 'dispatching'
+          if (unknown && canOpen) {
+            actions.appendChild(actionBtn('Inspect', 'Open the destination to check for the original prompt', () => { void openJob(j) }))
+          }
           if (!unsettled) {
             const resendTitle = failed ? 'Re-dispatch with the same mode, target, agent, model and prompt' : 'Dispatch a fresh copy of this job'
             actions.appendChild(actionBtn(failed ? 'Retry' : 'Clone', resendTitle, (e) => {
@@ -1225,7 +1239,7 @@
           }
           actions.appendChild(actionBtn('Delete', 'Remove this job from the list', () => { void deleteJob(j) }, true))
           row.appendChild(actions)
-          if (followupFor === j.id) {
+          if (!unsettled && !failed && followupFor === j.id) {
             const box = document.createElement('div')
             box.className = 'followupBox'
             const inp = document.createElement('input')

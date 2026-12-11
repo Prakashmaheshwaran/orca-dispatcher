@@ -288,6 +288,7 @@ test('inline image callers retain independent files for later edits', async (t) 
   await worker.request('dispatch.send', {
     mode: 'floating', prompt, attachments: [{ name: firstName, sourceJobId: first.id }]
   })
+  await new Promise<void>((resolve) => setImmediate(resolve))
   assert.equal(launchedPrompts()[2], agentPrompt(prompt, firstPath))
 })
 
