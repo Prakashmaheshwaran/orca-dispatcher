@@ -65,8 +65,10 @@ export type DispatchJob = {
   surface?: string | null
   /** Saved attachment file names handed to the agent. */
   attachments?: string[]
-  /** Live status mirrored from Orca's agent events / workspace status. */
+  /** Live status reported for the job's own terminal or Orca chat session. */
   liveState?: LiveStateT | null
+  /** Launch handle verified when the status was observed. Older workspace-wide badges lack this. */
+  liveRecipient?: string | null
   /** The agent's own outcome when it finished (success, failure, …). */
   liveOutcome?: string | null
   /** Session captured by a Home chat dispatch; older bot handoffs may have an open-only hint here. */

@@ -27,15 +27,12 @@ function savedJob(id: string, overrides: Partial<DispatchJob> = {}): DispatchJob
     id, name: id, mode: 'floating', status: 'dispatched', createdAt: '2026-01-01T00:00:00.000Z',
     prompt: 'Saved fixture task', agent, projectName: null, botName: null, modelLabel: null, effort: null,
     note: null, error: null, worktreeId: floating, surface: 'terminal', handle: 'term_' + id,
-    liveState: 'working', liveOutcome: null, ...overrides
+    liveState: 'working', liveOutcome: null, liveRecipient: 'term_' + id, ...overrides
   }
 }
 
-function workspaceStatus(job: DispatchJob, state: 'working' | 'permission' | 'done') {
-  return {
-    id: job.worktreeId, kind: 'worktree', name: job.name, path: '/fixture/workspace', branch: null, hostId: null,
-    status: { state, unread: false, terminalCount: 1, lastActivityAt: null }
-  }
+function terminalStatus(job: DispatchJob, state: LiveStateT) {
+  return { terminalId: job.handle, state, title: null, agent, stateStartedAt: Date.now() }
 }
 
 function recordCli(t: TestContext, launch?: ReturnType<typeof pause>) {
@@ -57,7 +54,7 @@ function recordCli(t: TestContext, launch?: ReturnType<typeof pause>) {
 async function mountHistory(t: TestContext, host: Host, gates: {
   read?: (attempt: number) => Promise<void> | undefined
   write?: (attempt: number, jobs: SavedJob[]) => Promise<void> | undefined
-  workspaceList?: () => Promise<void> | undefined
+  agentsList?: () => Promise<void> | undefined
 } = {}) {
   let reads = 0
   const writes: SavedJob[][] = []
@@ -70,7 +67,7 @@ async function mountHistory(t: TestContext, host: Host, gates: {
           async call(method, ...args) {
             const reply = await orca.host.call(method, ...args)
             // Gate the worker's reply after the mock host becomes idle.
-            if (method === 'workspace.list') await gates.workspaceList?.()
+            if (method === 'agents.list') await gates.agentsList?.()
             return reply
           }
         },
@@ -126,13 +123,15 @@ test('startup and first dispatch share a storage read; delayed reconciliation sk
     storage: { jobs: [older, removed] },
     results: {
       'statusBar.update': () => ({ ok: true }),
-      'workspace.list': () => ({ workspaces: [workspaceStatus(older, 'done'), workspaceStatus(removed, 'done')], truncated: false })
+      'agents.list': ({ workspaceId }: { workspaceId: string }) => ({
+        agents: [older, removed].filter((job) => job.worktreeId === workspaceId).map((job) => terminalStatus(job, 'done'))
+      })
     }
   })
   const history = await mountHistory(t, host, {
     // If startup starts two reads, a third read would finish before either one.
     read: (attempt) => attempt === 1 ? initialRead.hold() : attempt === 2 ? duplicateRead.hold() : undefined,
-    workspaceList: statusRead.hold
+    agentsList: statusRead.hold
   })
   const { worker, writes } = history
   await initialRead.reached
@@ -173,10 +172,10 @@ test('a slower startup reconciliation cannot supersede a fresher poll', gatedTes
   const host = mockHost({
     storage: { jobs: [job] },
     results: {
-      'workspace.list': () => ({ workspaces: [workspaceStatus(job, ++polls === 1 ? 'done' : 'working')], truncated: false })
+      'agents.list': () => ({ agents: [terminalStatus(job, ++polls === 1 ? 'done' : 'working')] })
     }
   })
-  const { worker, writes } = await mountHistory(t, host, { workspaceList: () => polls === 1 ? oldPoll.hold() : undefined })
+  const { worker, writes } = await mountHistory(t, host, { agentsList: () => polls === 1 ? oldPoll.hold() : undefined })
   await oldPoll.reached
   now += 5001
   assert.deepEqual(await readHistory(worker, host), [job])
@@ -356,8 +355,7 @@ test('startup reconciliation notifies only after the final live state commits', 
   const host = mockHost({
     storage: { jobs: [job] },
     results: {
-      'workspace.list': () => ({ workspaces: [workspaceStatus(job, 'permission')], truncated: false }),
-      'agents.list': () => ({ agents: [{ terminalId: job.handle, state: 'done', title: null, agent, stateStartedAt: now }] }),
+      'agents.list': () => ({ agents: [terminalStatus(job, 'done')] }),
       'notifications.show': () => ({ ok: true })
     }
   })
