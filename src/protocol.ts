@@ -92,6 +92,39 @@ export type DispatchInput = {
   existingWorktree?: boolean
 }
 
+export type RoutingSection = 'router' | 'cleanup'
+export type RoutingKeySource = 'saved in plugin' | 'environment'
+export type RoutingConfigSummary = {
+  provider: string
+  model: string
+  baseUrl: string
+  endpoint: string | null
+  threshold: number
+  timeoutSec: number
+  hasKey: boolean
+  keySource: RoutingKeySource | null
+  hasLegacyKey: boolean
+  cleanupProvider: string
+  cleanupModel: string
+  cleanupBaseUrl: string
+  cleanupEndpoint: string | null
+  cleanupHasKey: boolean
+  cleanupKeySource: RoutingKeySource | null
+  cleanupHasLegacyKey: boolean
+}
+export type RoutingConfigInput = {
+  provider?: string
+  model?: string
+  baseUrl?: string
+  threshold?: number
+  timeoutSec?: number
+  apiKey?: string | null
+  cleanupProvider?: string
+  cleanupModel?: string
+  cleanupBaseUrl?: string
+  cleanupApiKey?: string | null
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'targets.get': { output: { projects: ProjectT[]; bots: BotT[] } }
@@ -110,12 +143,11 @@ declare module 'orca' {
     'attachment.begin': { input: { name: string; type: string }; output: { id: string } }
     'attachment.chunk': { input: { id: string; index: number; data: string }; output: { ok: boolean; received: number } }
     'attachment.finish': { input: { id: string }; output: { id: string; name: string; path: string; size: number } }
-    'router.config.get': {
-      output: { provider: string; model: string; baseUrl: string; threshold: number; timeoutSec: number; hasKey: boolean; keySource: string | null; cleanupProvider: string; cleanupModel: string; cleanupBaseUrl: string; cleanupHasKey: boolean; cleanupKeySource: string | null }
-    }
-    'router.config.set': {
-      input: { provider?: string; model?: string; baseUrl?: string; threshold?: number; timeoutSec?: number; apiKey?: string | null; cleanupProvider?: string; cleanupModel?: string; cleanupBaseUrl?: string; cleanupApiKey?: string | null }
-      output: { provider: string; model: string; baseUrl: string; threshold: number; timeoutSec: number; hasKey: boolean; keySource: string | null; cleanupProvider: string; cleanupModel: string; cleanupBaseUrl: string; cleanupHasKey: boolean; cleanupKeySource: string | null }
+    'router.config.get': { output: RoutingConfigSummary }
+    'router.config.set': { input: RoutingConfigInput; output: RoutingConfigSummary }
+    'router.config.clearKey': {
+      input: { section: RoutingSection; provider: string; endpoint: string | null }
+      output: RoutingConfigSummary
     }
     'route.classify': {
       input: { text: string; hasAttachments?: boolean }
@@ -127,6 +159,7 @@ declare module 'orca' {
         confidence: number
         cleanedPrompt?: string
         reason?: string
+        detail?: string
       }
     }
     'route.correct': {
