@@ -250,8 +250,9 @@
       .subSeg { display: flex; gap: 4px; padding: 3px; width: fit-content; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 999px; background: color-mix(in srgb, currentColor 7%, transparent); }
       .subSeg .segBtn { padding: 4px 11px; font-size: 12px; }
       .botCtx { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
-      .botCtx select { width: auto; flex: 1; min-width: 120px; padding: 5px 8px; font-size: 12px; }
-      .checkboxRow { display: flex; gap: 6px; align-items: center; font-size: 12px; white-space: nowrap; }
+      .botCtx select { width: auto; flex: 1; min-width: 120px; max-width: 100%; padding: 5px 8px; font-size: 12px; }
+      .botCtxNote { flex-basis: 100%; color: #ffd479; }
+      .checkboxRow { display: flex; gap: 6px; align-items: center; font-size: 12px; overflow-wrap: anywhere; }
       .checkboxRow input { width: auto; margin: 0; }
       .composer { position: relative; }
       .mentionPop {
@@ -306,11 +307,6 @@
           <button type="button" class="ghostBtn xsBtn" id="wtCurrentBtn" hidden>Current workspace</button>
         </div>
       </div>
-    </div>
-
-    <div id="botContextRow" class="botCtx" style="display:none">
-      <label class="checkboxRow"><input type="checkbox" id="attachCtxChk" /> Attach project context</label>
-      <select id="attachCtxSelect" style="display:none" title="Project context sent with the bot message"></select>
     </div>
 
     <details id="modelDetails">
@@ -452,6 +448,11 @@
         <span id="mentionChipText"></span>
         <button type="button" class="routeChipClear" id="mentionChipClear" title="Remove @target routing">×</button>
       </div>
+      <div id="botContextRow" class="botCtx" hidden>
+        <label class="checkboxRow"><input type="checkbox" id="attachCtxChk" aria-describedby="botContextNote" /><span id="attachCtxLabel">Attach project context</span></label>
+        <select id="attachCtxSelect" hidden aria-label="Project context sent with the bot message" aria-describedby="botContextNote"></select>
+        <div id="botContextNote" class="botCtxNote xs" role="status" hidden></div>
+      </div>
       <div class="hintRow muted xs">⏎ dispatch · ⇧⏎ new line · @target routes offline</div>
     </div>
     <div class="errorBox" id="errorBox"></div>
@@ -495,10 +496,12 @@
       // Existing-worktree targeting.
       let worktreeCatalog = null
       let worktreeMode = 'new', existingWorktreeId = ''
-      // Bot project context is opt-in (bug fix: never leak a project silently).
-      let attachProjectContext = false, attachProjectId = ''
+      // One draft's opt-in for the bot that will actually receive it.
+      let botContext = null
+      let draftRevision = 0
       // Inline @target routing in the composer.
       let mentionSelection = null, mention = null, mentionIndex = -1, mentionOpen = false
+      let savedLiteralAddress = null
       // Monotonic guard so a stale classifier answer never wins.
       let classifySeq = 0
       let followupFor = null
@@ -685,8 +688,7 @@
           $('targetName').textContent = 'Choose a target'
           $('summaryLine').textContent = ''
           renderWorktreeRow()
-          renderBotContext(null)
-          syncDispatchBtn()
+          syncDispatchControls()
           return
         }
         if (s.type === 'floating') {
@@ -705,8 +707,7 @@
         const isBot = s.type === 'bot'
         $('modelDetails').style.display = isBot ? 'none' : ''
         renderWorktreeRow()
-        renderBotContext(s)
-        syncDispatchBtn()
+        syncDispatchControls()
       }
       function projectWorktrees(projectId) {
         if (!projectId || worktreeCatalog?.status !== 'loaded') return []
@@ -721,7 +722,7 @@
         const loading = { status: 'loading' }
         worktreeCatalog = loading
         renderWorktreeRow()
-        syncDispatchBtn()
+        syncDispatchControls()
 
         let catalog = { status: 'failed' }
         try {
@@ -732,7 +733,7 @@
         if (worktreeCatalog !== loading) return
         worktreeCatalog = catalog
         renderWorktreeRow()
-        syncDispatchBtn()
+        syncDispatchControls()
       }
       function renderWorktreePicker() {
         const select = $('wtSelect')
@@ -777,24 +778,55 @@
         setError('')
         saveSel()
         renderWorktreeRow()
-        syncDispatchBtn()
+        syncDispatchControls()
       }
-      function renderBotContext(s) {
-        const show = routeMode === 'manual' && s && s.type === 'bot'
-        $('botContextRow').style.display = show ? '' : 'none'
-        if (!show) return
+      function effectiveBot(explicit = mention) {
+        let target
+        if (explicit) target = explicit.target?.value
+        else if (routeMode === 'auto') target = visibleAutoRoute()?.value
+        else target = currentTargetKey()
+        if (!target?.startsWith('bot:')) return null
+        const botId = target.slice(4)
+        return bots.find((b) => b.id === botId && !b.paused) || null
+      }
+      function renderBotContext(bot, unavailable) {
+        const checkbox = $('attachCtxChk')
         const select = $('attachCtxSelect')
+        const note = $('botContextNote')
+        $('botContextRow').hidden = !bot
+        note.hidden = !unavailable
+        note.textContent = unavailable ? 'Project unavailable. Choose another project or uncheck to dispatch.' : ''
+        checkbox.checked = !!botContext
+        checkbox.disabled = !bot || (!botContext && !projects.length)
+        select.hidden = !botContext
+        if (bot) $('attachCtxLabel').textContent = 'Attach project context to ' + bot.name
+        if (!botContext) {
+          select.value = ''
+          return
+        }
         select.replaceChildren()
         projects.forEach((p) => {
           const op = document.createElement('option')
           op.value = p.id
-          op.textContent = p.displayName
+          const duplicate = projects.some((other) => other.id !== p.id && other.displayName === p.displayName)
+          op.textContent = p.displayName + (duplicate ? ' (' + p.id + ')' : '')
           select.appendChild(op)
         })
-        if (!attachProjectId || !projects.some((p) => p.id === attachProjectId)) attachProjectId = sel.projectId || (projects[0] ? projects[0].id : '')
-        if (attachProjectId) select.value = attachProjectId
-        $('attachCtxChk').checked = attachProjectContext
-        select.style.display = attachProjectContext ? '' : 'none'
+        if (unavailable) {
+          const op = document.createElement('option')
+          op.value = botContext.projectId
+          op.textContent = (botContext.projectName || botContext.projectId) + ' (unavailable)'
+          op.disabled = true
+          select.appendChild(op)
+        }
+        select.value = botContext.projectId
+      }
+      function setBotContextProject(project) {
+        const bot = effectiveBot()
+        botContext = bot && project
+          ? { botId: bot.id, projectId: project.id, projectName: project.displayName }
+          : null
+        syncDispatchControls()
       }
       function renderBrowse() {
         const q = $('targetFilter').value.trim().toLowerCase()
@@ -910,7 +942,11 @@
         const parts = []
         if (j.mode === 'bot') {
           parts.push('Bot · ' + (j.botName || 'bot'))
-          if (j.projectName) parts.push(j.projectName)
+          if (j.projectId) {
+            const project = projects.find((p) => p.id === j.projectId)
+            const label = project?.displayName || j.projectName || j.projectId
+            parts.push('Project context: ' + label + (project ? '' : ' (unavailable)'))
+          } else if (j.projectName) parts.push(j.projectName)
         } else if (j.mode === 'floating') {
           parts.push('Floating window')
           if (j.agent) parts.push(j.agent)
@@ -1014,7 +1050,12 @@
           if (j.agent) input.agent = j.agent
           if (j.mode === 'bot') {
             if (j.botId) input.botId = j.botId
-            if (j.projectId) input.projectId = j.projectId
+            if (j.projectId) {
+              if (!j.botId || !projects.some((p) => p.id === j.projectId)) {
+                throw new Error('The recorded bot or project context is unavailable. Edit the job to review its context.')
+              }
+              input.projectId = j.projectId
+            }
           } else {
             if (j.mode === 'worktree') input.projectId = j.projectId || ''
             if (j.modelId) {
@@ -1032,10 +1073,12 @@
           ? j.attachments.map((_, i) => ({ name: 'Saved image ' + (i + 1), state: 'pending' }))
           : []
         attachments = restoring.slice()
-        setError('')
-        if (j.mode === 'bot') sel = { ...sel, mode: 'bot', botId: j.botId || sel.botId }
+        if (j.mode === 'bot') sel = { ...sel, mode: 'bot', botId: j.botId || '' }
         else if (j.mode === 'floating') sel = { ...sel, mode: 'floating' }
         else sel = { ...sel, mode: 'worktree', projectId: j.projectId || sel.projectId }
+        ++draftRevision
+        botContext = null
+        setError('')
         if (j.mode === 'worktree') {
           worktreeMode = j.existingWorktree && j.worktreeId ? 'existing' : 'new'
           existingWorktreeId = j.existingWorktree && j.worktreeId ? j.worktreeId : ''
@@ -1044,9 +1087,19 @@
         modelId = j.modelId || ''
         effort = j.effort || 'default'
         mentionSelection = null
+        savedLiteralAddress = null
         $('prompt').value = j.prompt || ''
+        // A saved bot prompt is already addressed. Keep its leading @text literal until it is changed.
+        if (j.mode === 'bot') {
+          const text = $('prompt').value.trimStart()
+          const address = resolveMention(text)
+          if (address) savedLiteralAddress = text.slice(0, address.end ?? text.search(/\s|$/))
+        }
         if (j.mode === 'worktree' && worktreeMode === 'existing') void loadWorktrees(true)
         setRouteMode('manual')
+        if (j.mode === 'bot' && j.botId && j.projectId) {
+          botContext = { botId: j.botId, projectId: j.projectId, projectName: j.projectName }
+        }
         syncMention()
         renderAgents()
         renderModels()
@@ -1172,14 +1225,18 @@
       function attachmentsReady() {
         return attachments.every((att) => att.state === 'ready')
       }
-      function syncDispatchBtn() {
+      function syncDispatchControls() {
+        const bot = effectiveBot()
+        if (botContext && botContext.botId !== bot?.id) botContext = null
+        const unavailable = botContext && !projects.some((p) => p.id === botContext.projectId)
+        renderBotContext(bot, unavailable)
         const target = selectedTarget()
         const needsCheckout = target?.type === 'project' && worktreeMode === 'existing'
         const manualReady = target && (!needsCheckout || selectedWorktree(target.project.id))
         const ready = mention
           ? mention.target && mention.prompt.trim()
           : (routeMode === 'auto' || manualReady) && $('prompt').value.trim()
-        $('dispatchBtn').disabled = activeSubmissionId !== null || !ready || !attachmentsReady()
+        $('dispatchBtn').disabled = activeSubmissionId !== null || !ready || !attachmentsReady() || !!unavailable
       }
       async function runSubmission(submit) {
         if (activeSubmissionId !== null) return
@@ -1187,7 +1244,7 @@
         activeSubmissionId = submissionId
         try {
           setError('')
-          syncDispatchBtn()
+          syncDispatchControls()
           $('dispatchBtn').textContent = 'Dispatching…'
           await submit(submissionId)
         } catch (e) {
@@ -1195,7 +1252,7 @@
         } finally {
           activeSubmissionId = null
           $('dispatchBtn').textContent = 'Dispatch'
-          syncDispatchBtn()
+          syncDispatchControls()
         }
       }
       async function sendSubmission(submissionId, input) {
@@ -1235,7 +1292,7 @@
           status.textContent = attachmentsReady() ? '' : 'Loading images…'
         }
         status.hidden = !status.textContent
-        syncDispatchBtn()
+        syncDispatchControls()
       }
       function revokeAttachmentPreview(att) {
         if (att.preview) URL.revokeObjectURL(att.preview)
@@ -1248,6 +1305,7 @@
           revokeAttachmentPreview(att)
         }
         renderAttChips()
+        if (routeMode === 'auto' && items.length && !attachments.length) scheduleClassify()
       }
       async function restoreJobAttachments(jobId, items) {
         let restored = []
@@ -1273,6 +1331,7 @@
         const att = { name: file.name || 'pasted-image', type: file.type, state: 'pending' }
         attachments.push(att)
         renderAttChips()
+        if (routeMode === 'auto' && attachments.length === 1) scheduleClassify()
         file.arrayBuffer().then((buffer) => {
           if (!attachments.includes(att)) return
           att.preview = URL.createObjectURL(file)
@@ -1320,20 +1379,28 @@
         // Consume the separator, preserving any indentation and trailing whitespace.
         return text.slice(end).replace(/^(?:\r\n|\s)/, '')
       }
+      function startsWithAddress(text, prefix) {
+        const next = text[prefix.length]
+        return text.startsWith(prefix) && (!next || /\s/.test(next))
+      }
+      function hasTypedAddress(text) {
+        return text.startsWith('@') && !(savedLiteralAddress && startsWithAddress(text, savedLiteralAddress))
+      }
       function resolveMention(raw) {
         const text = raw.trimStart()
-        if (!text.startsWith('@')) {
+        if (!hasTypedAddress(text)) {
+          if (!text.startsWith('@')) savedLiteralAddress = null
           mentionSelection = null
           return null
         }
+        savedLiteralAddress = null
         const candidates = mentionCandidates()
         if (mentionSelection) {
           const { prefix, value } = mentionSelection
-          const next = text[prefix.length]
-          if (text.startsWith(prefix) && (!next || /\s/.test(next))) {
+          if (startsWithAddress(text, prefix)) {
             const target = candidates.find((c) => c.value === value)
             return target
-              ? { target, prompt: mentionRemainder(text, prefix.length) }
+              ? { target, prompt: mentionRemainder(text, prefix.length), end: prefix.length }
               : { error: 'The selected @target is no longer available.' }
           }
           mentionSelection = null
@@ -1362,7 +1429,7 @@
         const exact = matches.filter((m) => m.exact)
         const hit = exact[0]
         const ambiguous = exact.length > 1 || (hit && matches.some((m) => m !== hit && m.prefixEnd > hit.end))
-        if (hit && !ambiguous) return { target: hit.target, prompt: mentionRemainder(text, hit.end) }
+        if (hit && !ambiguous) return { target: hit.target, prompt: mentionRemainder(text, hit.end), end: hit.end }
         const error = ambiguous ? 'Ambiguous @target — choose a suggestion.'
           : matches.length ? 'Choose an @target from the suggestions.' : 'Unknown @target — check the name.'
         return { error, matches }
@@ -1427,12 +1494,13 @@
         mentionOpen = count > 0
         renderMentionChip()
         renderMentionPop()
-        syncDispatchBtn()
+        syncDispatchControls()
       }
       function acceptMention({ target, end }) {
         const input = $('prompt')
         const suffix = input.value.trimStart().slice(end) || ' '
         const prefix = '@' + target.names[0].replace(/\s+/g, ' ').trim()
+        ++draftRevision
         mentionSelection = { value: target.value, prefix }
         input.value = prefix + suffix
         syncMention()
@@ -1441,6 +1509,7 @@
       }
       function stripMention() {
         if (!mention?.target) return
+        ++draftRevision
         $('prompt').value = mention.prompt
         mentionSelection = null
         syncMention()
@@ -1452,13 +1521,22 @@
       let lastClassification = null
       let routeTimer = null
       let pendingClassification = null
+      function visibleAutoRoute() {
+        return routeTarget?.text === $('prompt').value && routeTarget.hasAttachments === (attachments.length > 0)
+          ? routeTarget
+          : null
+      }
       function setRouteMode(mode) {
         routeMode = mode === 'auto' ? 'auto' : 'manual'
         saveSel()
         renderModeSeg()
-        if (routeMode === 'manual') { clearRoute(); renderTarget() }
-        else scheduleClassify()
-        syncDispatchBtn()
+        if (routeMode === 'manual') {
+          clearRoute()
+          renderTarget()
+        } else {
+          scheduleClassify()
+          syncDispatchControls()
+        }
       }
       function renderModeSeg() {
         $('modeManualBtn').classList.toggle('active', routeMode === 'manual')
@@ -1472,7 +1550,10 @@
       function clearRoute() {
         routeTarget = null
         $('routeChip').hidden = true
-        renderAutoSummary()
+        if (routeMode === 'auto') {
+          renderAutoSummary()
+          syncDispatchControls()
+        }
       }
       function renderAutoSummary() {
         if (routeMode !== 'auto') return
@@ -1501,10 +1582,11 @@
         textEl.appendChild(conf)
         if (low) textEl.appendChild(document.createTextNode(' — not sure'))
         renderAutoSummary()
+        syncDispatchControls()
       }
       function classifyRoute() {
         const text = $('prompt').value
-        if (routeMode !== 'auto' || text.trimStart().startsWith('@') || text.length > MAX_PROMPT_LENGTH || text.trim().length < 3) {
+        if (routeMode !== 'auto' || hasTypedAddress(text.trimStart()) || text.length > MAX_PROMPT_LENGTH || text.trim().length < 3) {
           clearRoute()
           return null
         }
@@ -1544,7 +1626,7 @@
       }
       function scheduleClassify() {
         clearTimeout(routeTimer)
-        if ($('prompt').value.trimStart().startsWith('@')) { invalidateRoute(); return }
+        if (hasTypedAddress($('prompt').value.trimStart())) { invalidateRoute(); return }
         routeTimer = setTimeout(() => { void classifyRoute() }, 300)
       }
 
@@ -1815,6 +1897,9 @@
         if (!rawText.trim() || !attachmentsReady()) return
         const explicit = resolveMention(rawText)
         if (explicit && (!explicit.target || !explicit.prompt.trim())) return
+        const context = botContext && botContext.botId === effectiveBot(explicit)?.id ? botContext : null
+        if (context && !projects.some((p) => p.id === context.projectId)) return
+        const submittedRevision = draftRevision
         return runSubmission(async (submissionId) => {
           const submittedDraft = attachments
           const submittedAttachments = submittedDraft.slice()
@@ -1825,7 +1910,6 @@
           }
           const effAgent = auto ? ((agents.find((a) => a.default) || agents[0] || {}).id || undefined) : (agentId || undefined)
           const effModel = auto ? {} : (modelId ? { modelId, effort } : {})
-          const contextProjectId = attachProjectContext ? attachProjectId : ''
           let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
           let existingWid = ''
           clearTimeout(routeTimer)
@@ -1854,10 +1938,7 @@
               effProjectId = row.projectId
             }
           } else if (auto) {
-            const hasAttachments = submittedAttachments.length > 0
-            const route = routeTarget?.text === rawText && routeTarget.hasAttachments === hasAttachments
-              ? routeTarget
-              : await classifyRoute()
+            const route = visibleAutoRoute() || await classifyRoute()
             effMode = 'floating'
             if (route?.value.startsWith('bot:')) { effMode = 'bot'; effBotId = route.value.slice(4) }
             else if (route?.value.startsWith('project:')) { effMode = 'worktree'; effProjectId = route.value.slice(8) }
@@ -1885,7 +1966,6 @@
           if (effMode === 'bot') input = { mode: 'bot', botId: effBotId, prompt: effPrompt }
           else if (effMode === 'floating') input = { mode: 'floating', agent: effAgent, ...effModel, prompt: effPrompt }
           else input = { mode: 'worktree', projectId: effProjectId, agent: effAgent, ...effModel, prompt: effPrompt }
-          if (effMode === 'bot' && contextProjectId) input.projectId = contextProjectId
           if (effMode === 'worktree' && existingWid) input.worktreeId = existingWid
           if (submittedAttachments.length) {
             const uploaded = []
@@ -1895,9 +1975,19 @@
             }
             input.attachments = uploaded
           }
+          if (effMode === 'bot' && context && context.botId === effBotId) {
+            // Uploads can yield to edits or revocation before the actual request.
+            if (context !== botContext || !projects.some((p) => p.id === context.projectId)) {
+              setError('Project context changed before dispatch. Review the draft and try again.')
+              return
+            }
+            input.projectId = context.projectId
+          }
           await sendSubmission(submissionId, input)
           if (attachments !== submittedDraft) return
-          if ($('prompt').value === rawText) {
+          const sameDraft = draftRevision === submittedRevision && $('prompt').value === rawText
+          if (sameDraft || botContext === context) botContext = null
+          if (sameDraft) {
             $('prompt').value = ''
             invalidateRoute()
             syncMention()
@@ -1968,7 +2058,12 @@
         $('reasonSelect').addEventListener('change', (e) => { effort = e.target.value; saveSel(); renderModels() })
         const promptEl = $('prompt')
         $('mentionChipClear').addEventListener('click', stripMention)
-        promptEl.addEventListener('input', () => { syncMention(); scheduleClassify() })
+        promptEl.addEventListener('input', () => {
+          ++draftRevision
+          if (!promptEl.value.trim()) botContext = null
+          syncMention()
+          scheduleClassify()
+        })
         promptEl.addEventListener('keydown', (e) => {
           if (e.isComposing) return
           const enter = e.key === 'Enter' && (!e.shiftKey || e.metaKey || e.ctrlKey)
@@ -2054,24 +2149,25 @@
           existingWorktreeId = ''
           saveSel()
           renderWorktreeRow()
-          syncDispatchBtn()
+          syncDispatchControls()
         })
         $('wtExistingBtn').addEventListener('click', () => {
           worktreeMode = 'existing'
           saveSel()
           renderWorktreeRow()
-          syncDispatchBtn()
+          syncDispatchControls()
           void loadWorktrees()
         })
         $('wtSelect').addEventListener('change', (e) => chooseWorktree(e.target.value))
         $('wtCurrentBtn').addEventListener('click', () => chooseWorktree(worktreeCatalog?.currentWorkspaceId))
         // Bot project context is opt-in.
         $('attachCtxChk').addEventListener('change', (e) => {
-          attachProjectContext = !!e.target.checked
-          renderBotContext(selectedTarget())
+          const project = e.target.checked && (projects.find((p) => p.id === sel.projectId) || projects[0])
+          setBotContextProject(project)
         })
         $('attachCtxSelect').addEventListener('change', (e) => {
-          attachProjectId = e.target.value || ''
+          const project = projects.find((p) => p.id === e.target.value)
+          if (botContext && project) setBotContextProject(project)
         })
         $('clearFailedBtn').addEventListener('click', () => { void clearJobs('failed') })
         $('clearAllBtn').addEventListener('click', () => { void clearJobs('all') })
@@ -2092,7 +2188,7 @@
         await loadAll()
         void loadRouterConfig()
         renderModeSeg()
-        syncDispatchBtn()
+        syncDispatchControls()
       })()
     </script>
   </body>
