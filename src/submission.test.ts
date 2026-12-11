@@ -89,9 +89,9 @@ test('overlapping dispatch requests share one acceptance for each ID; legacy cal
     const distinct = [original.job, separate.job, legacy1.job, legacy2.job]
     assert.equal(new Set(distinct.map((job) => job.id)).size, 4)
     assert.deepEqual(distinct.map((job) => job.submissionId), ['first-submit', 'second-submit', undefined, undefined])
+    await turn()
     assert.equal(cli.actions().length, 4)
     assert.equal((await worker.request('jobs.get')).jobs.length, 4)
-    await turn()
   } finally {
     await worker.deactivate()
   }
@@ -166,7 +166,7 @@ test('an uncertain launch is shown distinctly and offers no re-dispatch action',
   panel.deliverPosts()
   const [row] = panel.element('jobsList').children
   assert.equal(row.children[0].children[1].children[0].children[0].textContent, 'delivery unknown')
-  assert.deepEqual(row.children[1].children.map((button) => button.textContent), ['Edit', 'Delete'])
+  assert.deepEqual(row.children[1].children.map((button) => button.textContent), ['Inspect', 'Edit', 'Delete'])
   assert.equal(panel.submissions().length, 1)
   assert.equal(cli.actions().length, 1)
 })

@@ -12,6 +12,7 @@ const input = { mode: 'floating', prompt: 'Check the staging queue', submissionI
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve))
 const gatedTest = { timeout: 5000 }
 type Host = ReturnType<typeof mockHost>
+type SavedJob = DispatchJob & { dispatchProgress?: { stage: string } }
 
 function pause() {
   let entered!: () => void
@@ -42,7 +43,9 @@ function recordCli(t: TestContext, launch?: ReturnType<typeof pause>) {
   const calls = mockOrcaCli(t, {
     'agent installed': { agents: [{ id: agent, default: true }] },
     'agent models': { models: [] },
-    'agent launch': { worktreeId: floating, outcome: { kind: 'terminal', handle: 'term_fixture' } },
+    'agent launch': {
+      worktreeId: floating, outcome: { kind: 'terminal', handle: 'term_fixture' }, prompt: { outcome: 'handed-to-terminal' }
+    },
     'project list': { projects: [] },
     'repo list': { repos: [] },
     'bot list': { bots: [] },
@@ -53,11 +56,11 @@ function recordCli(t: TestContext, launch?: ReturnType<typeof pause>) {
 
 async function mountHistory(t: TestContext, host: Host, gates: {
   read?: (attempt: number) => Promise<void> | undefined
-  write?: (attempt: number) => Promise<void> | undefined
+  write?: (attempt: number, jobs: SavedJob[]) => Promise<void> | undefined
   workspaceList?: () => Promise<void> | undefined
 } = {}) {
   let reads = 0
-  const writes: DispatchJob[][] = []
+  const writes: SavedJob[][] = []
   const worker = await mountWorker({
     default(orca: OrcaWorkerApi) {
       main.default({
@@ -83,9 +86,9 @@ async function mountHistory(t: TestContext, host: Host, gates: {
           },
           async set(key, value) {
             if (key !== 'jobs') return orca.storage.set(key, value)
-            const snapshot = structuredClone(value) as DispatchJob[]
+            const snapshot = structuredClone(value) as SavedJob[]
             writes.push(snapshot)
-            await gates.write?.(writes.length)
+            await gates.write?.(writes.length, snapshot)
             await orca.storage.set(key, snapshot)
           }
         }
@@ -98,7 +101,8 @@ async function mountHistory(t: TestContext, host: Host, gates: {
 
 async function readHistory(worker: TestWorker, host: Host) {
   const { jobs } = await worker.request('jobs.get')
-  assert.deepEqual(jobs, host.data().storage.jobs)
+  const saved = host.data().storage.jobs as SavedJob[]
+  assert.deepEqual(jobs, saved.map(({ dispatchProgress, ...job }) => job))
   return jobs
 }
 
@@ -188,30 +192,30 @@ test('a pending or rejected launch receipt cannot dirty history or undo a queued
   const receiptWrite = pause()
   const host = mockHost({ storage: { jobs: [] } })
   const { worker, writes } = await mountHistory(t, host, {
-    async write(attempt) {
-      if (attempt !== 2) return
+    async write(_, [row]) {
+      if (row?.status !== 'dispatched') return
       await receiptWrite.hold()
       throw new Error('Fixture launch receipt write failed')
     }
   })
   const { job } = await worker.request('dispatch.send', input)
   await receiptWrite.reached
-  assert.equal(writes[1][0].status, 'dispatched')
+  const beforeDelete = writes.length
+  assert.equal(writes.at(-1)?.[0].status, 'dispatched')
   assert.equal(job.status, 'dispatching')
   assert.deepEqual(await readHistory(worker, host), [job])
   assert.deepEqual((await worker.request('dispatch.send', input)).job, job)
   assert.equal(launches().length, 1)
   const deleting = worker.request('jobs.delete', { id: job.id })
   await turn()
-  assert.equal(writes.length, 2)
+  assert.equal(writes.length, beforeDelete)
   assert.deepEqual(worker.posts.map((post) => post.payload), [{ jobs: [job] }])
 
   receiptWrite.resume()
   assert.deepEqual(await deleting, { jobs: [], removed: 1 })
   await turn()
   assert.deepEqual(await readHistory(worker, host), [])
-  assert.deepEqual(writes[2], [])
-  assert.equal(writes.length, 3)
+  assert.deepEqual(writes.slice(beforeDelete), [[]])
   assert.deepEqual(worker.posts.map((post) => post.payload), [{ jobs: [job] }, { jobs: [] }])
 })
 
@@ -220,9 +224,9 @@ test('repeated result write failures leave acceptance replayable without launchi
   const fallbackWrite = pause()
   const host = mockHost({ storage: { jobs: [] } })
   const { worker, writes } = await mountHistory(t, host, {
-    async write(attempt) {
-      if (attempt === 2) throw new Error('Fixture launch receipt write failed')
-      if (attempt === 3) {
+    async write(_, [row]) {
+      if (row?.dispatchProgress?.stage === 'result') throw new Error('Fixture launch receipt write failed')
+      if (row?.status === 'unknown') {
         await fallbackWrite.hold()
         throw new Error('Fixture fallback write failed')
       }
@@ -230,8 +234,8 @@ test('repeated result write failures leave acceptance replayable without launchi
   })
   const { job } = await worker.request('dispatch.send', input)
   await fallbackWrite.reached
-  assert.equal(writes[2][0].status, 'unknown')
-  assert.equal(writes[2][0].handle, job.handle)
+  assert.equal(writes.at(-1)?.[0].status, 'unknown')
+  assert.equal(writes.at(-1)?.[0].handle, job.handle)
   assert.deepEqual(await readHistory(worker, host), [job])
   fallbackWrite.resume()
   await turn()
@@ -257,12 +261,14 @@ test('a panel deletion commits ahead of a delayed launch reply and stays deleted
   panel.rowAction('Delete').emit('click')
   await panel.settle()
   assert.equal(panel.element('jobCount').textContent, '0')
+  assert.deepEqual(writes.at(-1), [])
+  const afterDelete = writes.length
 
   launchReply.resume()
   await turn()
   panel.deliverPosts()
   assert.equal(launches().length, 1)
-  assert.equal(writes.length, 2)
+  assert.equal(writes.length, afterDelete)
   assert.deepEqual(await readHistory(worker, host), [])
   assert.equal(panel.element('jobCount').textContent, '0')
 })
