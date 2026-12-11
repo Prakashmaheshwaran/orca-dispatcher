@@ -40,6 +40,8 @@ export type LiveStateT = 'working' | 'blocked' | 'waiting' | 'done'
 
 export type DispatchJob = {
   id: string
+  /** Correlates the accepted job with its submission. Absent on older jobs. */
+  submissionId?: string
   name: string
   mode: string
   status: string
@@ -72,6 +74,8 @@ export type DispatchJob = {
   existingWorktree?: boolean
 }
 export type DispatchInput = {
+  /** One ID per intentional submission. Replays return the accepted job while it is in history. */
+  submissionId?: string
   mode: string
   projectId?: string
   botId?: string

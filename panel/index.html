@@ -478,7 +478,8 @@
       let sel = { mode: 'worktree', projectId: '', botId: '' }
       let routeMode = 'manual'
       let agentId = '', modelId = '', effort = 'default'
-      let attachments = [], busy = false
+      let attachments = []
+      let activeSubmissionId = null
       let jobKindFilter = 'all', jobLimit = 15
       // Per-target (agent, model, effort) defaults, persisted in od.selection.
       let perTargetConfig = {}
@@ -943,7 +944,7 @@
         b.title = title
         b.addEventListener('click', (e) => {
           e.stopPropagation()
-          onPress()
+          onPress(e)
         })
         return b
       }
@@ -980,10 +981,8 @@
           setError(e && e.message ? e.message : String(e))
         }
       }
-      async function retryJob(j) {
-        busy = true
-        setError('')
-        try {
+      function retryJob(j) {
+        return runSubmission(async (submissionId) => {
           const input = { mode: j.mode, prompt: j.prompt }
           if (j.agent) input.agent = j.agent
           if (j.mode === 'bot') {
@@ -997,14 +996,8 @@
             }
             if (j.existingWorktree && j.worktreeId) input.worktreeId = j.worktreeId
           }
-          const out = await orca.plugin.request('dispatch.send', input)
-          jobs = [out.job, ...jobs]
-          renderJobs()
-        } catch (e) {
-          setError(e && e.message ? e.message : String(e))
-        } finally {
-          busy = false
-        }
+          await sendSubmission(submissionId, input)
+        })
       }
       function editJob(j) {
         setRouteMode('manual')
@@ -1087,13 +1080,14 @@
           row.appendChild(main)
           const actions = document.createElement('div')
           actions.className = 'jobActions'
-          if (j.status === 'failed') {
-            actions.appendChild(actionBtn('Retry', 'Re-dispatch with the same mode, target, agent, model and prompt', () => { void retryJob(j) }))
-          } else {
-            actions.appendChild(actionBtn('Clone', 'Dispatch a fresh copy of this job', () => { void retryJob(j) }))
-          }
+          const failed = j.status === 'failed'
+          const resendTitle = failed ? 'Re-dispatch with the same mode, target, agent, model and prompt' : 'Dispatch a fresh copy of this job'
+          actions.appendChild(actionBtn(failed ? 'Retry' : 'Clone', resendTitle, (e) => {
+            if (e.detail > 1) return
+            void retryJob(j)
+          }))
           actions.appendChild(actionBtn('Edit', 'Load this job back into the composer', () => editJob(j)))
-          if (j.status !== 'failed') {
+          if (!failed) {
             actions.appendChild(actionBtn('Follow-up', 'Send another message to this job', () => {
               followupFor = followupFor === j.id ? null : j.id
               renderJobs()
@@ -1144,7 +1138,33 @@
       }
       function syncDispatchBtn() {
         const canRoute = routeMode === 'auto' || !!selectedTarget() || !!mention || !!resolveMention($('prompt').value)
-        $('dispatchBtn').disabled = busy || !canRoute || !$('prompt').value.trim()
+        $('dispatchBtn').disabled = activeSubmissionId !== null || !canRoute || !$('prompt').value.trim()
+      }
+      async function runSubmission(submit) {
+        if (activeSubmissionId !== null) return
+        const submissionId = crypto.getRandomValues(new Uint32Array(4)).join('-')
+        activeSubmissionId = submissionId
+        try {
+          setError('')
+          syncDispatchBtn()
+          $('dispatchBtn').textContent = 'Dispatching…'
+          await submit(submissionId)
+        } catch (e) {
+          setError(e && e.message ? e.message : String(e))
+        } finally {
+          activeSubmissionId = null
+          $('dispatchBtn').textContent = 'Dispatch'
+          syncDispatchBtn()
+        }
+      }
+      async function sendSubmission(submissionId, input) {
+        $('dispatchBtn').textContent = 'Dispatching…'
+        const { job } = await orca.plugin.request('dispatch.send', { ...input, submissionId })
+        // The jobs.updated event can deliver this job before the direct receipt.
+        if (!jobs.some((j) => j.id === job.id)) {
+          jobs = [job, ...jobs]
+          renderJobs()
+        }
       }
       function renderAttChips() {
         const wrap = $('attChips')
@@ -1306,6 +1326,7 @@
       let routeTarget = null
       let lastClassification = null
       let routeTimer = null
+      let pendingClassification = null
       function setRouteMode(mode) {
         routeMode = mode === 'auto' ? 'auto' : 'manual'
         saveSel()
@@ -1356,26 +1377,36 @@
         if (low) textEl.appendChild(document.createTextNode(' — not sure'))
         renderAutoSummary()
       }
-      async function classifyRoute() {
-        const text = $('prompt').value.trim()
-        if (routeMode !== 'auto' || parseMention($('prompt').value)) { clearRoute(); return }
-        if (text.length < 3) { clearRoute(); return }
+      function classifyRoute() {
+        const raw = $('prompt').value
+        const text = raw.trim()
+        if (routeMode !== 'auto' || parseMention(raw) || text.length < 3) { clearRoute(); return null }
+        const hasAttachments = attachments.length > 0
+        if (pendingClassification?.seq === classifySeq && pendingClassification.text === text &&
+          pendingClassification.hasAttachments === hasAttachments) {
+          return pendingClassification.result
+        }
         const seq = ++classifySeq
-        try {
-          const data = await orca.plugin.request('route.classify', { text, hasAttachments: attachments.length > 0 })
-          // A newer classification started, or the prompt changed while this one was in flight.
-          if (seq !== classifySeq) return
-          if ($('prompt').value.trim() !== text) return
-          if (!data) return
+        const result = orca.plugin.request('route.classify', { text, hasAttachments }).then((data) => {
+          if (!data) return null
+          const target = data.targetValue
+            ? { value: data.targetValue, label: data.label, cleanedPrompt: data.cleanedPrompt || text, text, hasAttachments }
+            : null
+          // A submission can use its own result even when a newer draft owns the chip.
+          if (seq !== classifySeq || routeMode !== 'auto' || $('prompt').value.trim() !== text ||
+            (attachments.length > 0) !== hasAttachments) {
+            return target
+          }
           lastClassification = { value: data.suggestedValue || data.targetValue || null, text }
-          if (data.targetValue) {
-            routeTarget = { value: data.targetValue, label: data.label, confidence: data.confidence, cleanedPrompt: data.cleanedPrompt || text, text }
-            showRouteChip(data, false)
-          } else if (data.suggestedValue) {
-            routeTarget = null
-            showRouteChip(data, true)
-          } else clearRoute()
-        } catch {}
+          routeTarget = target
+          if (target || data.suggestedValue) showRouteChip(data, !target)
+          else clearRoute()
+          return target
+        }).catch(() => null).finally(() => {
+          if (pendingClassification?.seq === seq) pendingClassification = null
+        })
+        pendingClassification = { seq, text, hasAttachments, result }
+        return result
       }
       function scheduleClassify() {
         clearTimeout(routeTimer)
@@ -1644,99 +1675,90 @@
         })
       }
 
-      async function dispatch() {
-        const rawText = $('prompt').value.trim()
-        if (!rawText || busy) return
-        const auto = routeMode === 'auto'
-        const explicit = resolveMention($('prompt').value) || (mention && mention.token ? mention : null)
-        // An explicit @target is resolved locally: no classifier call at all.
-        if (!explicit && auto && (!routeTarget || routeTarget.text !== rawText)) await classifyRoute()
-        let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
-        let existingWid = ''
-        if (explicit) {
-          effPrompt = explicit.prompt || rawText
-          if (explicit.value === 'floating') effMode = 'floating'
-          else if (explicit.value.startsWith('bot:')) {
-            effMode = 'bot'
-            effBotId = explicit.value.slice(4)
-          } else if (explicit.value.startsWith('project:')) {
-            effMode = 'worktree'
-            effProjectId = explicit.value.slice(8)
-          } else if (explicit.value === 'current') {
-            effMode = 'worktree'
-            existingWid = currentWorkspaceId || ''
-            if (!existingWid) {
-              setError('No focused workspace to route to — open a worktree first.')
-              return
-            }
-            const row = worktrees.find((w) => w.id === existingWid)
-            if (row && row.projectId) effProjectId = row.projectId
-          }
-        } else if (auto && routeTarget && routeTarget.text === rawText) {
-          const v = routeTarget.value
-          if (v === 'floating') effMode = 'floating'
-          else if (v.startsWith('bot:')) { effMode = 'bot'; effBotId = v.slice(4) }
-          else if (v.startsWith('project:')) { effMode = 'worktree'; effProjectId = v.slice(8) }
-          effPrompt = routeTarget.cleanedPrompt || rawText
-        } else if (auto) {
-          effMode = 'floating'
-        } else if (!selectedTarget()) {
-          return
-        }
-        if (!explicit && !auto && effMode === 'worktree' && worktreeMode === 'existing') {
-          if (!existingWorktreeId) {
-            setError('Pick an existing worktree, or switch back to New worktree.')
-            return
-          }
-          if (effProjectId === sel.projectId) existingWid = existingWorktreeId
-        }
-        // Only a deliberate target choice should teach the classifier.
-        if ((!auto || explicit) && lastClassification && lastClassification.text === rawText && lastClassification.value) {
-          const usedValue = effMode === 'floating' ? 'floating' : effMode === 'bot' ? 'bot:' + effBotId : 'project:' + effProjectId
-          if (usedValue !== lastClassification.value) {
-            void orca.plugin.request('route.correct', { text: rawText, targetValue: usedValue, classifiedValue: lastClassification.value }).catch(() => {})
-          }
-        }
-        busy = true
-        setError('')
-        syncDispatchBtn()
-        $('dispatchBtn').textContent = 'Dispatching…'
-        try {
-          let input
+      function dispatch() {
+        const draft = $('prompt').value
+        const rawText = draft.trim()
+        if (!rawText) return
+        return runSubmission(async (submissionId) => {
+          const submittedAttachments = attachments.slice()
+          const auto = routeMode === 'auto'
+          const explicit = resolveMention(draft) || (mention && mention.token ? mention : null)
           const effAgent = auto ? ((agents.find((a) => a.default) || agents[0] || {}).id || undefined) : (agentId || undefined)
           const effModel = auto ? {} : (modelId ? { modelId, effort } : {})
+          const contextProjectId = attachProjectContext ? attachProjectId : ''
+          let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
+          let existingWid = ''
+          clearTimeout(routeTimer)
+
+          // An explicit @target is resolved locally: no classifier call at all.
+          if (explicit) {
+            effPrompt = explicit.prompt || rawText
+            if (explicit.value === 'floating') effMode = 'floating'
+            else if (explicit.value.startsWith('bot:')) {
+              effMode = 'bot'
+              effBotId = explicit.value.slice(4)
+            } else if (explicit.value.startsWith('project:')) {
+              effMode = 'worktree'
+              effProjectId = explicit.value.slice(8)
+            } else if (explicit.value === 'current') {
+              effMode = 'worktree'
+              existingWid = currentWorkspaceId || ''
+              if (!existingWid) {
+                setError('No focused workspace to route to — open a worktree first.')
+                return
+              }
+              const row = worktrees.find((w) => w.id === existingWid)
+              if (row && row.projectId) effProjectId = row.projectId
+            }
+          } else if (auto) {
+            const hasAttachments = submittedAttachments.length > 0
+            const route = routeTarget?.text === rawText && routeTarget.hasAttachments === hasAttachments
+              ? routeTarget
+              : await classifyRoute()
+            effMode = 'floating'
+            if (route?.value.startsWith('bot:')) { effMode = 'bot'; effBotId = route.value.slice(4) }
+            else if (route?.value.startsWith('project:')) { effMode = 'worktree'; effProjectId = route.value.slice(8) }
+            if (route) effPrompt = route.cleanedPrompt
+          } else if (!selectedTarget()) {
+            return
+          }
+          if (!explicit && !auto && effMode === 'worktree' && worktreeMode === 'existing') {
+            if (!existingWorktreeId) {
+              setError('Pick an existing worktree, or switch back to New worktree.')
+              return
+            }
+            if (effProjectId === sel.projectId) existingWid = existingWorktreeId
+          }
+          // Only a deliberate target choice should teach the classifier.
+          if ((!auto || explicit) && lastClassification && lastClassification.text === rawText && lastClassification.value) {
+            const usedValue = effMode === 'floating' ? 'floating' : effMode === 'bot' ? 'bot:' + effBotId : 'project:' + effProjectId
+            if (usedValue !== lastClassification.value) {
+              void orca.plugin.request('route.correct', { text: rawText, targetValue: usedValue, classifiedValue: lastClassification.value }).catch(() => {})
+            }
+          }
+          let input
           if (effMode === 'bot') input = { mode: 'bot', botId: effBotId, prompt: effPrompt }
           else if (effMode === 'floating') input = { mode: 'floating', agent: effAgent, ...effModel, prompt: effPrompt }
           else input = { mode: 'worktree', projectId: effProjectId, agent: effAgent, ...effModel, prompt: effPrompt }
-          if (effMode === 'bot' && attachProjectContext && attachProjectId) input.projectId = attachProjectId
+          if (effMode === 'bot' && contextProjectId) input.projectId = contextProjectId
           if (effMode === 'worktree' && existingWid) input.worktreeId = existingWid
-          if (attachments.length) {
+          if (submittedAttachments.length) {
             const uploaded = []
-            for (let i = 0; i < attachments.length; i++) {
-              $('dispatchBtn').textContent = 'Uploading image ' + (i + 1) + '/' + attachments.length + '…'
-              uploaded.push(await uploadAttachment(attachments[i]))
+            for (const att of submittedAttachments) {
+              $('dispatchBtn').textContent = 'Uploading image ' + (uploaded.length + 1) + '/' + submittedAttachments.length + '…'
+              uploaded.push(await uploadAttachment(att))
             }
             input.attachments = uploaded
           }
-          const out = await orca.plugin.request('dispatch.send', input)
-          jobs = [out.job, ...jobs]
-          $('prompt').value = ''
-          attachments = []
-          clearRoute()
-          mention = null
-          mentionOpen = false
-          renderMentionChip()
-          renderMentionPop()
-          lastClassification = null
+          await sendSubmission(submissionId, input)
+          if ($('prompt').value === draft) {
+            $('prompt').value = ''
+            invalidateRoute()
+            syncMention()
+          }
+          attachments = attachments.filter((att) => !submittedAttachments.includes(att))
           renderAttChips()
-          renderJobs()
-        } catch (e) {
-          setError(e && e.message ? e.message : String(e))
-        } finally {
-          busy = false
-          $('dispatchBtn').textContent = 'Dispatch'
-          syncDispatchBtn()
-        }
+        })
       }
       async function loadAll() {
         try {
@@ -1803,7 +1825,7 @@
           if (mentionOpen) return
           if (e.shiftKey && !e.metaKey && !e.ctrlKey) return
           e.preventDefault()
-          void dispatch()
+          if (!e.repeat) void dispatch()
         })
         promptEl.addEventListener('paste', (e) => {
           const files = Array.from((e.clipboardData && e.clipboardData.files) || []).filter((f) => f.type.startsWith('image/'))
@@ -1850,7 +1872,10 @@
         } catch {}
         $('modeManualBtn').addEventListener('click', () => setRouteMode('manual'))
         $('modeAutoBtn').addEventListener('click', () => setRouteMode('auto'))
-        $('dispatchBtn').addEventListener('click', () => { void dispatch() })
+        $('dispatchBtn').addEventListener('click', (e) => {
+          if (e.detail > 1) return
+          void dispatch()
+        })
         // Existing-worktree targeting (Manual mode only).
         $('wtNewBtn').addEventListener('click', () => {
           worktreeMode = 'new'
