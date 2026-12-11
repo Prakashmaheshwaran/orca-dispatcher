@@ -5,6 +5,7 @@ import { test, type TestContext } from 'node:test'
 import { assert, mockHost, mountWorker, type MockHostOptions } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { DispatchInput, DispatchJob } from './protocol'
+import { fixtureServer, scopedBotHomes } from './test/cli-fixture'
 import * as main from './worker'
 
 const project = { id: 'github:fixture/replay', displayName: 'Replay fixture' }
@@ -15,7 +16,8 @@ const session = '11111111-1111-4111-8111-111111111111'
 const address = 'orca_session_id:' + session
 const dispatcher = 'term_dispatch-fixture'
 const bot = { id: 'fixture-bot', name: 'Fixture bot', agent: 'codex' }
-const botStorage = { botHomes: { [bot.id]: session } }
+const pairedHost = 'fixture-paired-host'
+const botStorage = scopedBotHomes({ [bot.id]: session }, fixtureServer(pairedHost))
 const operationId = '1787600000000-0123456789abcdef0123456789abcdef'
 const createId = '22222222-2222-4222-8222-222222222222'
 const chatId = '33333333-3333-4333-8333-333333333333'
@@ -53,7 +55,7 @@ const missingHome = error('agent_unknown', 'The original Home session is unavail
 async function fixture(t: TestContext, respond: (call: Invocation) => Reply, storage: MockHostOptions['storage'] = {}) {
   const env = {
     ORCA_CLI_COMMAND: './replay-fixture-only',
-    ORCA_ENVIRONMENT: 'fixture-paired-host',
+    ORCA_ENVIRONMENT: pairedHost,
     ORCA_TERMINAL_HANDLE: 'term_fixture-caller',
     ORCA_DISPATCH_FROM: dispatcher
   }
@@ -78,7 +80,8 @@ async function fixture(t: TestContext, respond: (call: Invocation) => Reply, sto
   ) => {
     const command = args.slice(0, 2).join(' ')
     let reply: Reply
-    if (Object.hasOwn(catalog, command)) reply = ok(catalog[command])
+    if (command === 'environment show') reply = ok({ environment: { id: args[2].slice('--environment='.length) } })
+    else if (Object.hasOwn(catalog, command)) reply = ok(catalog[command])
     else {
       const call = { file, args, cwd: opts.cwd, host: opts.env?.ORCA_ENVIRONMENT, caller: opts.env?.ORCA_TERMINAL_HANDLE }
       actions.push(call)
@@ -203,8 +206,8 @@ for (const mode of ['worktree', 'floating']) {
     const [launch, replay] = actions
     assert.equal(launch.args[launch.args.indexOf('--worktree') + 1],
       'id:' + (mode === 'worktree' ? worktreeId : 'global-floating-terminal'))
-    assert.equal(launch.host, mode === 'worktree' ? 'fixture-paired-host' : undefined)
-    assert.equal(launch.caller, mode === 'worktree' ? 'term_fixture-caller' : undefined)
+    assert.equal(launch.host, pairedHost)
+    assert.equal(launch.caller, undefined)
     assertReplay(launch, replay, '--retry-launch', operationId)
   })
 }
@@ -352,7 +355,10 @@ test('a lost bot handoff only reads the same request receipt; an absent or pendi
 })
 
 test('follow-up receipt recovery preserves chat and terminal recipients and reports unconfirmed delivery', async (t) => {
-  const common = { name: 'fixture-job', status: 'dispatched', prompt: 'Initial task', createdAt: '2026-01-01T00:00:00.000Z' }
+  const common = {
+    name: 'fixture-job', status: 'dispatched', prompt: 'Initial task', createdAt: '2026-01-01T00:00:00.000Z',
+    cliServer: fixtureServer(pairedHost)
+  }
   const jobs = [
     { ...common, id: 'chat-job', mode: 'floating', surface: 'structured', handle: address },
     { ...common, id: 'terminal-job', mode: 'worktree', surface: 'terminal', handle: 'term_fixture-target' }
@@ -369,7 +375,8 @@ test('follow-up receipt recovery preserves chat and terminal recipients and repo
   assert.deepEqual(actions[0].args, ['agent', 'send', address, '--text=' + prompt, '--json'])
   assertReplay(actions[0], actions[1], '--retry-request', chatId)
   assert.deepEqual(actions[2].args, [
-    'orchestration', 'send', '--to', 'term_fixture-target', '--type', 'handoff', '--subject=fixture-job', '--body=' + prompt, '--json'
+    'orchestration', 'send', '--to', 'term_fixture-target', '--type', 'handoff', '--subject=fixture-job', '--body=' + prompt,
+    '--from', dispatcher, '--full', '--json'
   ])
   assertHandoffLookup(actions[2], actions[3])
 })

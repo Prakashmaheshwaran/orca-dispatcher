@@ -1,8 +1,9 @@
 import { test, type TestContext } from 'node:test'
 import { assert, mockHost, mountWorker, type TestWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { OrcaServer } from './orca-cli'
 import type { DispatchJob, LiveStateT } from './protocol'
-import { mockOrcaCli } from './test/cli-fixture'
+import { fixtureServer, mockOrcaCli } from './test/cli-fixture'
 import { mountPanel } from './test/panel-fixture'
 import * as main from './worker'
 
@@ -12,7 +13,7 @@ const input = { mode: 'floating', prompt: 'Check the staging queue', submissionI
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve))
 const gatedTest = { timeout: 5000 }
 type Host = ReturnType<typeof mockHost>
-type SavedJob = DispatchJob & { dispatchProgress?: { stage: string } }
+type SavedJob = DispatchJob & { cliServer?: OrcaServer; dispatchProgress?: { stage: string } }
 
 function pause() {
   let entered!: () => void
@@ -22,12 +23,12 @@ function pause() {
   return { reached, resume, async hold() { entered(); await wait } }
 }
 
-function savedJob(id: string, overrides: Partial<DispatchJob> = {}): DispatchJob {
+function savedJob(id: string, overrides: Partial<DispatchJob> = {}): SavedJob {
   return {
     id, name: id, mode: 'floating', status: 'dispatched', createdAt: '2026-01-01T00:00:00.000Z',
     prompt: 'Saved fixture task', agent, projectName: null, botName: null, modelLabel: null, effort: null,
     note: null, error: null, worktreeId: floating, surface: 'terminal', handle: 'term_' + id,
-    liveState: 'working', liveOutcome: null, ...overrides
+    liveState: 'working', liveOutcome: null, cliServer: fixtureServer(), ...overrides
   }
 }
 
@@ -102,8 +103,12 @@ async function mountHistory(t: TestContext, host: Host, gates: {
 async function readHistory(worker: TestWorker, host: Host) {
   const { jobs } = await worker.request('jobs.get')
   const saved = host.data().storage.jobs as SavedJob[]
-  assert.deepEqual(jobs, saved.map(({ dispatchProgress, ...job }) => job))
+  assert.deepEqual(jobs, saved.map(publicJob))
   return jobs
+}
+
+function publicJob({ dispatchProgress, cliServer, ...job }: SavedJob) {
+  return job
 }
 
 function reportState(worker: TestWorker, job: DispatchJob, state: LiveStateT) {
@@ -179,12 +184,12 @@ test('a slower startup reconciliation cannot supersede a fresher poll', gatedTes
   const { worker, writes } = await mountHistory(t, host, { workspaceList: () => polls === 1 ? oldPoll.hold() : undefined })
   await oldPoll.reached
   now += 5001
-  assert.deepEqual(await readHistory(worker, host), [job])
+  assert.deepEqual(await readHistory(worker, host), [publicJob(job)])
   assert.equal(polls, 2)
   oldPoll.resume()
   await turn()
   assert.deepEqual(writes, [])
-  assert.deepEqual(await readHistory(worker, host), [job])
+  assert.deepEqual(await readHistory(worker, host), [publicJob(job)])
 })
 
 test('a pending or rejected launch receipt cannot dirty history or undo a queued deletion', gatedTest, async (t) => {
@@ -285,12 +290,12 @@ test('an event queued during deletion stays bound to its original terminal job',
   await deleteWrite.reached
   const done = reportState(worker, removed, 'done')
   await turn()
-  assert.deepEqual(await readHistory(worker, host), [removed, other])
+  assert.deepEqual(await readHistory(worker, host), [publicJob(removed), publicJob(other)])
   deleteWrite.resume()
 
   await Promise.all([deleting, done])
   assert.deepEqual(writes, [[other]])
-  assert.deepEqual(await readHistory(worker, host), [other])
+  assert.deepEqual(await readHistory(worker, host), [publicJob(other)])
 })
 
 test('failed live and delete writes leave the committed row available for the next update', gatedTest, async (t) => {
@@ -320,7 +325,7 @@ test('failed live and delete writes leave the committed row available for the ne
   panel.rowAction('Delete').emit('click')
   await turn()
   assert.equal(writes.length, 1)
-  assert.deepEqual(await readHistory(worker, host), [job])
+  assert.deepEqual(await readHistory(worker, host), [publicJob(job)])
 
   liveWrite.resume()
   await done
@@ -328,7 +333,7 @@ test('failed live and delete writes leave the committed row available for the ne
   const blocked = reportState(worker, job, 'blocked')
   await turn()
   assert.equal(writes.length, 2)
-  assert.deepEqual(await readHistory(worker, host), [job])
+  assert.deepEqual(await readHistory(worker, host), [publicJob(job)])
   assert.equal(worker.posts.length, 0)
   assert.deepEqual(host.callsOf('notifications.show'), [])
   deleteWrite.resume()
@@ -336,7 +341,7 @@ test('failed live and delete writes leave the committed row available for the ne
   await blocked
   await panel.settle()
   panel.deliverPosts()
-  const updated = { ...job, liveState: 'blocked' }
+  const updated = { ...publicJob(job), liveState: 'blocked' }
   assert.deepEqual(await readHistory(worker, host), [updated])
   assert.deepEqual(worker.posts.map((post) => post.payload), [{ jobs: [updated] }])
   assert.match(panel.element('errorBox').textContent, /Fixture delete write failed/)
@@ -370,18 +375,18 @@ test('startup reconciliation notifies only after the final live state commits', 
   })
   await reconcileWrite.reached
   assert.equal(writes[0][0].liveState, 'done')
-  assert.deepEqual(await readHistory(worker, host), [job])
+  assert.deepEqual(await readHistory(worker, host), [publicJob(job)])
   assert.equal(worker.posts.length, 0)
   assert.deepEqual(host.callsOf('notifications.show'), [])
 
   reconcileWrite.resume()
   await turn()
-  assert.deepEqual(await readHistory(worker, host), [job])
+  assert.deepEqual(await readHistory(worker, host), [publicJob(job)])
   assert.equal(worker.posts.length, 0)
   assert.deepEqual(host.callsOf('notifications.show'), [])
 
   now += 5001
-  const updated = { ...job, liveState: 'done' }
+  const updated = { ...publicJob(job), liveState: 'done' }
   assert.deepEqual(await readHistory(worker, host), [updated])
   assert.deepEqual(worker.posts.map((post) => post.payload), [{ jobs: [updated] }])
   const notices = host.callsOf('notifications.show') as { title: string }[]
@@ -398,6 +403,6 @@ test('history retains the same last 100 records and does not restore evicted job
   await turn()
   const retained = await readHistory(worker, host)
   assert.deepEqual(retained.map((row) => row.id), [...saved.slice(1).map((row) => row.id), job.id])
-  assert.deepEqual(await worker.request('jobs.delete', { id: job.id }), { jobs: saved.slice(1), removed: 1 })
-  assert.deepEqual(await readHistory(worker, host), saved.slice(1))
+  assert.deepEqual(await worker.request('jobs.delete', { id: job.id }), { jobs: saved.slice(1).map(publicJob), removed: 1 })
+  assert.deepEqual(await readHistory(worker, host), saved.slice(1).map(publicJob))
 })

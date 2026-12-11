@@ -10,6 +10,7 @@ import { assert, mockHost, mountWorker } from 'orca/testing'
 import type { JsonValue } from 'orca/worker'
 import type { DispatchInput, DispatchJob } from './protocol'
 import * as main from './worker'
+import { fixtureServer, scopedBotHomes } from './test/cli-fixture'
 
 const alpha = { id: 'fixture-alpha', name: 'Atlas', session: 'orca_session_id:fixture-atlas-home' }
 const beta = { id: 'fixture-beta', name: 'Beacon', session: 'orca_session_id:fixture-beacon-home' }
@@ -97,8 +98,8 @@ async function mountPanel(t: TestContext, options: {
   })
   const worker = await mountWorker(main, { host: mockHost({
     storage: {
-      jobs: options.jobs || [],
-      botHomes: Object.fromEntries(bots.map((bot) => [bot.id, bot.session.split(':')[1]]))
+      jobs: (options.jobs || []).map((job) => ({ ...job, cliServer: fixtureServer() })),
+      ...scopedBotHomes(Object.fromEntries(bots.map((bot) => [bot.id, bot.session.split(':')[1]])))
     }
   }) })
   t.after(async () => {
@@ -429,7 +430,7 @@ test('history restores the recorded bot and opt-in, including visible unavailabl
     delivery(beta, plain.prompt),
     delivery(alpha, missing.prompt),
     delivery(alpha, missing.prompt, birch),
-    delivery(beta, attached.prompt, birch)
+    { ...delivery(beta, attached.prompt, birch), sourceJobId: attached.id }
   ])
   assert.deepEqual(panel.deliveries(), [
     cliSend(beta, editedPrompt, birch),

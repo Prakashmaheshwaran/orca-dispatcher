@@ -4,6 +4,8 @@ import { syncBuiltinESMExports } from 'node:module'
 import { test } from 'node:test'
 import { assert, mockHost, mountWorker } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { serverKey } from './orca-cli'
+import { fixtureServer, scopedBotHomes } from './test/cli-fixture'
 import { mountPanel } from './test/panel-fixture'
 import * as main from './worker'
 
@@ -58,7 +60,8 @@ test('overlapping bot Home learners leave the inbox unread and preserve both val
         break
       }
       case 'orchestration check':
-        assert.equal(options.env.ORCA_TERMINAL_HANDLE, dispatcher)
+        assert.equal(options.env.ORCA_TERMINAL_HANDLE, undefined)
+        assert.equal(args[args.indexOf('--terminal') + 1], dispatcher)
         // Like Orca, an ordinary check takes the entire batch before the caller filters it.
         result = { messages: args.includes('--peek') ? [...unread] : unread.splice(0) }
         break
@@ -89,7 +92,7 @@ test('overlapping bot Home learners leave the inbox unread and preserve both val
   })
 
   const saved = { 'h13-existing': 'h13-existing-home' }
-  const host = mockHost({ storage: { botHomes: saved } })
+  const host = mockHost({ storage: scopedBotHomes(saved) })
   let writes = 0
   let releaseWrite!: () => void
   const firstWrite = new Promise<void>((resolve) => { releaseWrite = resolve })
@@ -102,7 +105,7 @@ test('overlapping bot Home learners leave the inbox unread and preserve both val
           async get(key) { return structuredClone(await orca.storage.get(key)) },
           async set(key, value) {
             // Hold the first commit so concurrent read-modify-write operations would overlap.
-            if (key === 'botHomes' && ++writes === 1) await firstWrite
+            if (key === 'botHomesByServer' && ++writes === 1) await firstWrite
             await orca.storage.set(key, value)
           }
         }
@@ -153,14 +156,17 @@ test('overlapping bot Home learners leave the inbox unread and preserve both val
     releaseWrite()
     await nextTurn()
   }
-  assert.deepEqual(host.data().storage.botHomes, { ...saved, [atlas.id]: atlas.session, [beacon.id]: beacon.session })
+  assert.deepEqual(host.data().storage.botHomesByServer, {
+    [serverKey(fixtureServer())]: { ...saved, [atlas.id]: atlas.session, [beacon.id]: beacon.session }
+  })
 
   await submit(atlas, 'Message to Atlas Home')
   await submit(beacon, 'Message to Beacon Home')
   assert.deepEqual(calls('agent send'), bots.map((bot) =>
     ['agent', 'send', address(bot.session), '--text=Message to ' + bot.name + ' Home', '--json']))
   assert.equal(calls('orchestration send').length, 2)
-  assert.deepEqual(calls('orchestration check'), Array.from({ length: 4 }, () => ['orchestration', 'check', '--peek', '--json']))
+  assert.deepEqual(calls('orchestration check'), Array.from({ length: 4 },
+    () => ['orchestration', 'check', '--terminal', dispatcher, '--peek', '--json']))
   assert.deepEqual((await worker.request('jobs.get')).jobs.slice(2).map((job) => job.surface), ['home-chat', 'home-chat'])
   assert.deepEqual(worker.refusals, [])
 })
