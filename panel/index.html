@@ -310,7 +310,7 @@
     </div>
 
     <details id="modelDetails">
-      <summary>Model &amp; reasoning <span class="muted xs" id="modelSummary">Agent default</span></summary>
+      <summary>Model &amp; reasoning <span class="muted xs" id="modelSummary" aria-live="polite">Agent default</span></summary>
       <div class="colGap">
         <div id="agentRow" style="display:none">
           <label class="fieldLabel" for="agentSelect">Agent</label>
@@ -484,10 +484,13 @@
       const SVG_LAYERS = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>'
       const MASCOT_EMOJI = { A: '🐧', N: '🐧', M: '🪼', E: '🦫' }
 
-      let projects = [], bots = [], agents = [], models = [], jobs = []
+      let projects = [], bots = [], agents = [], jobs = []
       let sel = { mode: 'worktree', projectId: '', botId: '' }
       let routeMode = 'manual'
-      let agentId = '', modelId = '', effort = 'default'
+      let modelConfig = { agentId: '', modelId: '', effort: 'default' }
+      let settledModelConfig = modelConfig
+      let modelCatalog = null
+      let targetCatalogRead = 0
       let attachments = []
       let activeSubmissionId = null
       let jobKindFilter = 'all', jobLimit = 15
@@ -546,57 +549,35 @@
         if (sel.mode === 'floating') return 'floating'
         return 'project:' + sel.projectId
       }
-      function snapshotTargetConfig() {
+      function rememberTargetConfig(config) {
         const key = currentTargetKey()
-        if (!key || key.endsWith(':')) return
-        perTargetConfig[key] = { agentId, modelId, effort }
-      }
-      async function applyTargetConfig(key) {
-        const cfg = perTargetConfig[key]
-        if (!cfg) return
-        const nextAgent = cfg.agentId && agents.some((a) => a.id === cfg.agentId) ? cfg.agentId : agentId
-        if (nextAgent !== agentId) {
-          agentId = nextAgent
-          await loadModels(agentId)
-        }
-        const model = models.find((m) => m.id === cfg.modelId)
-        modelId = model ? cfg.modelId : ''
-        effort = model && model.efforts.some((e) => e.value === cfg.effort) ? cfg.effort : 'default'
-        renderAgents()
-        renderModels()
-        saveSel()
+        if (!key.endsWith(':')) perTargetConfig[key] = config
       }
       function cycleTarget(dir) {
-        setRouteMode('manual')
         const list = targetListAll().filter((t) => !t.disabled)
         if (!list.length) return
         const curVal = currentTargetKey()
         let cur = list.findIndex((t) => t.value === curVal)
         if (cur < 0) cur = 0
-        void applyTargetValue(list[(cur + dir + list.length) % list.length].value)
+        applyTargetValue(list[(cur + dir + list.length) % list.length].value)
       }
-      async function applyTargetValue(v) {
+      function applyTargetValue(v) {
         const prevKey = currentTargetKey()
-        snapshotTargetConfig()
-        setRouteMode('manual')
         if (v === 'floating') sel = { ...sel, mode: 'floating' }
         else if (v === 'bot' || v.startsWith('bot:')) sel = { ...sel, mode: 'bot', botId: v === 'bot' ? sel.botId : v.slice(4) }
         else if (v.startsWith('project:')) sel = { ...sel, mode: 'worktree', projectId: v.slice(8) }
-        saveSel()
-        renderTarget()
-        await loadWorktrees(false)
-        if (currentTargetKey() !== prevKey) await applyTargetConfig(currentTargetKey())
-        renderTarget()
+        const key = currentTargetKey()
+        if (key !== prevKey) void applyModelConfig(perTargetConfig[key] || settledModelConfig)
+        setRouteMode('manual')
+        void loadWorktrees()
       }
       async function saveSel() {
         try {
           await orca.storage.set('od.selection', {
             ...sel,
-            agentId,
-            modelId,
-            effort,
+            ...modelConfig,
             routeMode,
-            perTargetConfig,
+            perTargetConfig: { ...perTargetConfig },
             worktreeMode,
             existingWorktreeId
           })
@@ -609,13 +590,19 @@
             if (['worktree', 'bot', 'floating'].includes(v.mode)) sel.mode = v.mode
             if (typeof v.projectId === 'string') sel.projectId = v.projectId
             if (typeof v.botId === 'string') sel.botId = v.botId
-            if (typeof v.agentId === 'string') agentId = v.agentId
-            if (typeof v.modelId === 'string') modelId = v.modelId
-            if (typeof v.effort === 'string') effort = v.effort
             if (v.routeMode === 'auto' || v.routeMode === 'manual') routeMode = v.routeMode
             if (v.perTargetConfig && typeof v.perTargetConfig === 'object' && !Array.isArray(v.perTargetConfig)) {
               perTargetConfig = v.perTargetConfig
             }
+            // Older panels saved edits to the selected target at the top level until leaving it.
+            const stored = [v.agentId, v.modelId, v.effort].some((value) => typeof value === 'string')
+              ? v : perTargetConfig[currentTargetKey()]
+            modelConfig = {
+              agentId: typeof stored?.agentId === 'string' ? stored.agentId : '',
+              modelId: typeof stored?.modelId === 'string' ? stored.modelId : '',
+              effort: typeof stored?.effort === 'string' ? stored.effort : 'default'
+            }
+            if (stored === v) rememberTargetConfig(modelConfig)
             if (v.worktreeMode === 'existing' || v.worktreeMode === 'new') worktreeMode = v.worktreeMode
             if (typeof v.existingWorktreeId === 'string') existingWorktreeId = v.existingWorktreeId
           }
@@ -856,16 +843,22 @@
           })
       }
       function closeBrowse() { $('browsePop').classList.remove('open') }
-      function curModel() { return models.find((m) => m.id === modelId) || null }
+      function curModel() { return modelCatalog?.models?.find((m) => m.id === modelConfig.modelId) || null }
       function modelSummary() {
+        if (modelCatalog?.status === 'loading') return 'Loading models…'
+        if (!modelCatalog || (modelCatalog.status === 'failed' && modelConfig.modelId)) return 'Models unavailable'
         const m = curModel()
         if (!m) return 'Agent default'
         const short = m.label.split('/').map((s) => s.trim()).pop() || m.label
+        const { effort } = modelConfig
         return short + (effort !== 'default' ? ' · ' + effort : '')
       }
       function renderModels() {
         const list = $('modelList')
         list.replaceChildren()
+        const { modelId, effort } = modelConfig
+        const models = modelCatalog?.models || []
+        const loading = modelCatalog?.status === 'loading'
         const q = $('modelFilter').value.trim().toLowerCase()
         const mkRow = (title, current, disabled, onPress) => {
           const row = document.createElement('button')
@@ -879,17 +872,18 @@
           row.addEventListener('click', onPress)
           return row
         }
-        list.appendChild(mkRow('Agent default', modelId === '', sel.mode === 'bot', () => selectModel('')))
+        list.appendChild(mkRow(loading ? 'Loading models…' : 'Agent default', !loading && modelId === '',
+          !modelCatalog || loading || sel.mode === 'bot', () => selectModel('')))
         models
           .filter((m) => !q || m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q))
           .forEach((m) => list.appendChild(mkRow(m.label, m.id === modelId, sel.mode === 'bot', () => selectModel(m.id))))
         $('modelSummary').textContent = modelSummary()
-        const rr = $('reasonRow')
+        const selEl = $('reasonSelect')
         const m = curModel()
+        $('reasonRow').style.display = m ? '' : 'none'
+        selEl.replaceChildren()
+        selEl.disabled = !m
         if (m) {
-          rr.style.display = ''
-          const selEl = $('reasonSelect')
-          selEl.replaceChildren()
           const opts = [{ value: 'default', label: 'Default' }, ...m.efforts.filter((e) => e.value !== 'default')]
           opts.forEach((o) => {
             const op = document.createElement('option')
@@ -897,31 +891,70 @@
             selEl.appendChild(op)
           })
           selEl.value = effort
-        } else {
-          rr.style.display = 'none'
         }
+      }
+      function commitModelChoice(modelId, effort) {
+        const model = modelCatalog?.models?.find((m) => m.id === modelId)
+        modelConfig = {
+          agentId: modelConfig.agentId,
+          modelId: model?.id || '',
+          effort: model?.efforts.some((e) => e.value === effort) ? effort : 'default'
+        }
+        settledModelConfig = modelConfig
+        rememberTargetConfig(modelConfig)
+        saveSel()
       }
       function selectModel(id) {
-        modelId = id
+        if (!modelCatalog || modelCatalog.status === 'loading') return
+        commitModelChoice(id, modelConfig.effort)
         const m = curModel()
-        if (!m || (effort !== 'default' && !m.efforts.some((e) => e.value === effort))) effort = 'default'
-        saveSel()
         $('modelFilter').value = m ? m.label : 'Agent default'
         renderModels()
+        syncDispatchControls()
         $('modelDetails').open = false
       }
-      async function loadModels(agent) {
-        if (!agent) { models = []; renderModels(); return }
-        try {
-          const out = await orca.plugin.request('models.get', { agent })
-          models = out.models || []
-          const selM = models.find((m) => m.id === modelId)
-          if (modelId && !selM) { modelId = ''; effort = 'default' }
-        } catch (e) {
-          models = []
-          setError(e && e.message ? e.message : String(e))
+      async function applyModelConfig(config, refresh = false) {
+        const targetKey = currentTargetKey()
+        const requestedAgent = typeof config.agentId === 'string' ? config.agentId : ''
+        const agent = agents.find((a) => a.id === requestedAgent)
+          || agents.find((a) => a.id === settledModelConfig.agentId)
+          || agents.find((a) => a.default) || agents[0]
+        const agentId = agent?.id ?? requestedAgent
+        const matchingAgent = !requestedAgent || agentId === requestedAgent
+        const previous = modelCatalog
+        if (previous?.targetKey !== targetKey || previous?.agentId !== agentId) $('modelFilter').value = ''
+        modelConfig = {
+          agentId,
+          modelId: matchingAgent && typeof config.modelId === 'string' ? config.modelId : '',
+          effort: matchingAgent && typeof config.effort === 'string' ? config.effort : 'default'
         }
+        renderAgents()
+        if (!agent) {
+          // Keep the desired preferences if the installed-agent list isn't available.
+          modelCatalog = null
+        } else if (!refresh && previous?.status === 'loaded' && previous.agentId === agentId) {
+          modelCatalog = { ...previous, targetKey }
+        } else {
+          // Each request owns its target and agent; even switching away and back invalidates it.
+          const loading = { targetKey, agentId, status: 'loading' }
+          modelCatalog = loading
+          renderModels()
+          syncDispatchControls()
+          let catalog, error
+          try {
+            const out = await orca.plugin.request('models.get', { agent: agentId })
+            catalog = { ...loading, status: 'loaded', models: out.models || [] }
+          } catch (e) {
+            catalog = { ...loading, status: 'failed' }
+            error = e && e.message ? e.message : String(e)
+          }
+          if (modelCatalog !== loading || currentTargetKey() !== targetKey || modelConfig.agentId !== agentId) return
+          modelCatalog = catalog
+          if (error) setError(error)
+        }
+        if (modelCatalog?.status === 'loaded') commitModelChoice(modelConfig.modelId, modelConfig.effort)
         renderModels()
+        syncDispatchControls()
       }
       function renderAgents() {
         const wrap = $('agentRow')
@@ -933,7 +966,7 @@
           op.value = a.id; op.textContent = a.name
           selEl.appendChild(op)
         })
-        if (agentId) selEl.value = agentId
+        if (modelConfig.agentId) selEl.value = modelConfig.agentId
       }
       function fmtTime(iso) {
         const d = new Date(iso)
@@ -1090,9 +1123,6 @@
           worktreeMode = j.existingWorktree && j.worktreeId ? 'existing' : 'new'
           existingWorktreeId = j.existingWorktree && j.worktreeId ? j.worktreeId : ''
         }
-        if (j.agent) agentId = j.agent
-        modelId = j.modelId || ''
-        effort = j.effort || 'default'
         mentionSelection = null
         savedLiteralAddress = null
         $('prompt').value = j.prompt || ''
@@ -1102,14 +1132,17 @@
           const address = resolveMention(text)
           if (address) savedLiteralAddress = text.slice(0, address.end ?? text.search(/\s|$/))
         }
+        void applyModelConfig({
+          agentId: j.agent || settledModelConfig.agentId,
+          modelId: j.modelId || '',
+          effort: j.effort || 'default'
+        })
         if (j.mode === 'worktree' && worktreeMode === 'existing') void loadWorktrees(true)
         setRouteMode('manual')
         if (j.mode === 'bot' && j.botId && j.projectId) {
           botContext = { botId: j.botId, projectId: j.projectId, projectName: j.projectName }
         }
         syncMention()
-        renderAgents()
-        renderModels()
         renderAttChips()
         if (restoring.length) void restoreJobAttachments(j.id, restoring)
         $('prompt').focus()
@@ -1238,6 +1271,10 @@
       function attachmentsReady() {
         return attachments.every((att) => att.state === 'ready')
       }
+      function modelSelectionUnavailable(explicit = mention) {
+        if (routeMode === 'auto' || (explicit?.target?.kind ?? sel.mode) === 'bot') return false
+        return !modelCatalog || modelCatalog.status === 'loading' || (modelCatalog.status === 'failed' && !!modelConfig.modelId)
+      }
       function syncDispatchControls() {
         const bot = effectiveBot()
         if (botContext && botContext.botId !== bot?.id) botContext = null
@@ -1249,7 +1286,8 @@
         const ready = mention
           ? mention.target && mention.prompt.trim()
           : (routeMode === 'auto' || manualReady) && $('prompt').value.trim()
-        $('dispatchBtn').disabled = activeSubmissionId !== null || !ready || !attachmentsReady() || !!unavailable
+        $('dispatchBtn').disabled = activeSubmissionId !== null || !ready || !attachmentsReady() || !!unavailable ||
+          modelSelectionUnavailable()
       }
       async function runSubmission(submit) {
         if (activeSubmissionId !== null) return
@@ -1910,6 +1948,7 @@
         if (!rawText.trim() || !attachmentsReady()) return
         const explicit = resolveMention(rawText)
         if (explicit && (!explicit.target || !explicit.prompt.trim())) return
+        if (modelSelectionUnavailable(explicit)) return
         const context = botContext && botContext.botId === effectiveBot(explicit)?.id ? botContext : null
         if (context && !projects.some((p) => p.id === context.projectId)) return
         const submittedRevision = draftRevision
@@ -1921,6 +1960,7 @@
             setError('prompt too long (max ' + MAX_PROMPT_LENGTH + ' chars)')
             return
           }
+          const { agentId, modelId, effort } = modelConfig
           const effAgent = auto ? ((agents.find((a) => a.default) || agents[0] || {}).id || undefined) : (agentId || undefined)
           const effModel = auto ? {} : (modelId ? { modelId, effort } : {})
           let effMode = sel.mode, effProjectId = sel.projectId, effBotId = sel.botId, effPrompt = rawText
@@ -2009,6 +2049,7 @@
         })
       }
       async function loadAll(refreshWorktrees = false) {
+        const read = ++targetCatalogRead
         void loadWorktrees(refreshWorktrees)
         try {
           const [t, a, j] = await Promise.all([
@@ -2016,26 +2057,31 @@
             orca.plugin.request('agents.get'),
             orca.plugin.request('jobs.get')
           ])
+          if (read !== targetCatalogRead) return
           projects = t.projects || []
           bots = t.bots || []
           agents = a.agents || []
           jobs = j.jobs || []
           // Resolve the project before rendering the picker or using it for dispatch.
+          const prevKey = currentTargetKey()
           const projectId = (projects.find((p) => p.id === sel.projectId) || projects[0])?.id || ''
           sel.projectId = projectId
           if (!selectedTarget() && projectId) sel.mode = 'worktree'
-          if (!agents.some((x) => x.id === agentId)) {
-            const d = agents.find((x) => x.default) || agents[0]
-            if (d) agentId = d.id
+          const key = currentTargetKey()
+          let config = modelConfig
+          if (key !== prevKey) {
+            const fallback = modelCatalog ? settledModelConfig : modelConfig
+            config = perTargetConfig[key] || fallback
           }
           setError('')
+          const loadingModels = applyModelConfig(config, true)
           syncMention()
-          renderAgents()
           renderTarget()
           renderBrowse()
           renderJobs()
-          await loadModels(agentId)
+          await loadingModels
         } catch (e) {
+          if (read !== targetCatalogRead) return
           setError(e && e.message ? e.message : String(e))
           renderTarget()
         }
@@ -2064,11 +2110,20 @@
         $('targetFilter').addEventListener('input', renderBrowse)
         $('targetFilter').addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeBrowse(); $('targetBtn').focus() } })
         $('agentSelect').addEventListener('change', (e) => {
-          agentId = e.target.value; modelId = ''; effort = 'default'
-          saveSel(); void loadModels(agentId)
+          const agentId = e.target.value
+          if (!agents.some((a) => a.id === agentId)) return
+          const config = { agentId, modelId: '', effort: 'default' }
+          // Choosing an agent explicitly clears its model and effort, even if discovery takes longer.
+          rememberTargetConfig(config)
+          void applyModelConfig(config)
+          saveSel()
         })
         $('modelFilter').addEventListener('input', renderModels)
-        $('reasonSelect').addEventListener('change', (e) => { effort = e.target.value; saveSel(); renderModels() })
+        $('reasonSelect').addEventListener('change', (e) => {
+          if (!curModel()) return
+          commitModelChoice(modelConfig.modelId, e.target.value)
+          renderModels()
+        })
         const promptEl = $('prompt')
         $('mentionChipClear').addEventListener('click', stripMention)
         promptEl.addEventListener('input', () => {
