@@ -133,6 +133,7 @@
         border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
         background: color-mix(in srgb, currentColor 6%, transparent);
       }
+      #routerProviderSeg { flex-wrap: wrap; }
       .segOpt {
         flex: none; padding: 5px 11px; border-radius: 7px; white-space: nowrap;
         font-size: 12px; font-weight: 500; color: color-mix(in srgb, currentColor 58%, transparent);
@@ -345,6 +346,7 @@
             <span class="statePill" id="routerStatePill"></span>
           </div>
           <div class="seg" id="routerProviderSeg" role="radiogroup" aria-label="Classifier provider">
+            <button type="button" class="segOpt" data-value="inherit" role="radio" aria-checked="false">Use environment</button>
             <button type="button" class="segOpt" data-value="jev" role="radio" aria-checked="false">Jev</button>
             <button type="button" class="segOpt" data-value="openai" role="radio" aria-checked="false">OpenAI</button>
             <button type="button" class="segOpt" data-value="openrouter" role="radio" aria-checked="false">OpenRouter</button>
@@ -1696,6 +1698,12 @@
       }
 
       const ROUTER_META = {
+        inherit: {
+          label: 'Use environment',
+          model: '',
+          hint: 'Follow the classifier provider in your environment. Save to apply.',
+          modelNote: ''
+        },
         jev: {
           label: 'Jev',
           model: 'jev-1.14.0',
@@ -1728,10 +1736,14 @@
         }
       }
       let savedRoutingConfig = null
+      // A native Settings edit can refresh savedRoutingConfig while the panel still has a draft.
+      let appliedRoutingConfig = null
       let routingBusy = false
       let routingDirty = false
       let routingRead = 0
       const routingDrafts = { router: {}, cleanup: {} }
+      const routerNumberFields = { threshold: 'routerThresholdInput', timeoutSec: 'routerTimeoutInput' }
+      const editedRouterNumbers = new Set()
       function providerLabel(v) { return (ROUTER_META[v] || ROUTER_META.jev).label }
       function activeSegValue(id) {
         const b = document.querySelector('#' + id + ' .segOpt.active')
@@ -1744,8 +1756,13 @@
           b.setAttribute('aria-checked', String(on))
         })
       }
+      function routingSelection(section) {
+        return activeSegValue(section + 'ProviderSeg') || (section === 'router' ? 'inherit' : 'openai')
+      }
       function routingProvider(section) {
-        return activeSegValue(section + 'ProviderSeg') || (section === 'router' ? 'jev' : 'openai')
+        const selection = routingSelection(section)
+        return selection === 'inherit' && appliedRoutingConfig?.providerPreference === 'inherit'
+          ? appliedRoutingConfig.provider : selection
       }
       function routingFields(section) {
         return {
@@ -1759,12 +1776,18 @@
         $(section + 'BaseInput').value = fields.baseUrl
       }
       function switchRoutingProvider(section, next) {
-        const prev = routingProvider(section)
+        const prev = routingSelection(section)
         if (prev === next) return
-        routingDrafts[section][prev] = routingFields(section)
-        setRoutingFields(section, next, routingDrafts[section][next] || { model: ROUTER_META[next].model, baseUrl: '' })
+        const fields = routingFields(section)
+        routingDrafts[section][prev] = fields
+        const sameProvider = next === routingProvider(section)
+        const nextFields = {
+          model: (sameProvider && fields.model) || ROUTER_META[next].model,
+          baseUrl: sameProvider ? fields.baseUrl : ''
+        }
+        setRoutingFields(section, next, routingDrafts[section][next] || nextFields)
         $(section + 'KeyInput').value = ''
-        if (section === 'router' && next !== 'jev') $('cleanupKeyInput').value = ''
+        if (section === 'router' && routingProvider(section) !== 'jev') $('cleanupKeyInput').value = ''
         routingEdited()
       }
       function setRouterStatus(text, kind) {
@@ -1818,7 +1841,7 @@
           renderKeyState(section, state)
         }
 
-        const routerOn = router.provider !== 'off'
+        const routerOn = router.provider !== 'off' && router.provider !== 'inherit'
         $('routerProviderHint').textContent = ROUTER_META[router.provider].hint
         $('routerLlmFields').hidden = !routerOn
         $('routerAdvanced').hidden = !routerOn
@@ -1837,6 +1860,7 @@
         else $('cleanupHint').textContent = 'Turn the classifier on to use prompt cleanup.'
 
         let summary = providerLabel(router.provider)
+        if (routingSelection('router') === 'inherit' && router.provider !== 'inherit') summary = 'Environment · ' + summary
         if (routerOn) summary += ' · ' + (router.model || 'no model') + ' · ' + router.status
         if (cleanupOn) summary += cleanup.status === 'Ready' ? ' · LLM cleanup' : ' · Cleanup: ' + cleanup.status
         $('routerSummary').textContent = summary
@@ -1850,10 +1874,12 @@
       }
       function applyRoutingConfig(cfg) {
         savedRoutingConfig = cfg
+        appliedRoutingConfig = cfg
         routingDirty = false
-        setRoutingFields('router', cfg.provider, { model: cfg.model || ROUTER_META[cfg.provider].model, baseUrl: cfg.baseUrl })
-        $('routerThresholdInput').value = String(cfg.threshold)
-        $('routerTimeoutInput').value = String(cfg.timeoutSec)
+        const suggestedModel = cfg.providerPreference === 'inherit' ? '' : ROUTER_META[cfg.provider].model
+        setRoutingFields('router', cfg.providerPreference, { model: cfg.model || suggestedModel, baseUrl: cfg.baseUrl })
+        for (const [name, id] of Object.entries(routerNumberFields)) $(id).value = String(cfg[name])
+        editedRouterNumbers.clear()
         const cleanupOn = cfg.cleanupProvider !== 'off'
         $('cleanupToggle').checked = cleanupOn
         if (cleanupOn) {
@@ -1892,15 +1918,28 @@
         clearRoute()
       }
       async function saveRouterConfig() {
+        const selection = routingSelection('router')
         const provider = routingProvider('router')
-        const input = {
-          provider,
-          ...routingFields('router'),
-          threshold: parseFloat($('routerThresholdInput').value),
-          timeoutSec: parseFloat($('routerTimeoutInput').value)
+        const routerOn = provider !== 'off' && provider !== 'inherit'
+        const previous = appliedRoutingConfig
+        const input = {}
+        if (selection !== (previous?.providerPreference || 'inherit')) input.provider = selection
+        if (routerOn) {
+          const fields = routingFields('router')
+          for (const [name, value] of Object.entries(fields)) {
+            if (previous?.provider !== provider || previous[name] !== value) input[name] = value
+          }
+          const keyVal = $('routerKeyInput').value.trim()
+          if (keyVal) {
+            input.apiKey = keyVal
+            input.apiKeyRecipient = { provider, baseUrl: fields.baseUrl }
+          }
         }
-        const keyVal = $('routerKeyInput').value.trim()
-        if (provider !== 'off' && keyVal) input.apiKey = keyVal
+        for (const name of editedRouterNumbers) {
+          const value = $(routerNumberFields[name]).value
+          if (value) input[name] = Number(value)
+          else if (routerOn) throw new Error('Enter a number, or clear the setting in Orca Settings to inherit.')
+        }
         if (provider === 'jev') {
           input.cleanupProvider = $('cleanupToggle').checked ? routingProvider('cleanup') : 'off'
           if (input.cleanupProvider !== 'off') {
@@ -1943,7 +1982,11 @@
       }
       function testRouting() {
         void routingAction('Saving…', async () => {
-          await saveRouterConfig()
+          const cfg = await saveRouterConfig()
+          if (cfg.provider === 'off') {
+            setRouterStatus('Classifier is off')
+            return
+          }
           setRouterStatus('Testing…')
           const testText = 'ask Pocket Log to log my lunch please'
           const data = await orca.plugin.request('route.classify', { text: testText, hasAttachments: false })
@@ -2204,6 +2247,9 @@
             if (btn) switchRoutingProvider(section, btn.dataset.value)
           })
           $(section + 'BaseInput').addEventListener('input', () => { $(section + 'KeyInput').value = '' })
+        }
+        for (const [name, id] of Object.entries(routerNumberFields)) {
+          $(id).addEventListener('input', () => editedRouterNumbers.add(name))
         }
         $('cleanupToggle').addEventListener('change', () => {
           if (!$('cleanupToggle').checked) $('cleanupKeyInput').value = ''
