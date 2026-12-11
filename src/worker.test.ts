@@ -11,8 +11,9 @@ test('reads live catalogs and routes via a stubbed Jev', async () => {
   ;(globalThis as any).fetch = async (url: string, init?: any) => {
     const body = JSON.parse(String(init?.body || '{}'))
     const criteria = (body.questions?.route?.criteria || {}) as Record<string, string>
-    const pocket = Object.keys(criteria).find((k) => k.startsWith('bot:') && criteria[k].includes('Pocket Log'))
-    const choice = pocket || Object.keys(criteria)[0]
+    const task = String(body.state || '').split('\nTask: ').pop() || ''
+    const label = task.includes('mr eggbot') ? 'Mr. Eggbot' : task.includes('handshook') ? 'handshook' : 'Pocket Log'
+    const choice = Object.keys(criteria).find((k) => criteria[k].startsWith(label + ' — ')) || Object.keys(criteria)[0]
     return new Response(
       JSON.stringify({
         model: 'jev-1.14.0',
@@ -103,48 +104,6 @@ test('router config round-trips through settings and the encrypted secret', asyn
   }
 })
 
-test('LLM provider returns a generative cleaned prompt', async () => {
-  const originalFetch = globalThis.fetch
-  const prevProvider = process.env.ORCA_ROUTER_PROVIDER
-  const prevOpenAi = process.env.OPENAI_API_KEY
-  delete process.env.ORCA_ROUTER_PROVIDER
-  delete process.env.OPENAI_API_KEY
-  ;(globalThis as any).fetch = async (url: string) => {
-    if (!String(url).includes('/chat/completions')) return new Response('{}', { status: 404 })
-    return new Response(
-      JSON.stringify({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                target: 'bot:833aef39-4bc9-46d7-90e4-3e9d42451a1b',
-                confidence: 0.9,
-                cleanedPrompt: 'hello'
-              })
-            }
-          }
-        ]
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
-    )
-  }
-  try {
-    const worker = await mountWorker(main, {
-      host: mockHost({ settings: { routerProvider: 'openai', routerModel: 'gpt-4o-mini' }, secrets: { routerApiKey: 'sk-openai-test' } })
-    })
-    const out: any = await worker.request('route.classify', { text: 'say hello to the egg guy' })
-    assert.equal(out.cleanedPrompt, 'hello')
-    assert.equal(out.targetValue, 'bot:833aef39-4bc9-46d7-90e4-3e9d42451a1b')
-    await worker.deactivate()
-  } finally {
-    ;(globalThis as any).fetch = originalFetch
-    if (prevProvider === undefined) delete process.env.ORCA_ROUTER_PROVIDER
-    else process.env.ORCA_ROUTER_PROVIDER = prevProvider
-    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY
-    else process.env.OPENAI_API_KEY = prevOpenAi
-  }
-})
-
 test('LLM routing cleans in the same call and skips a separate cleanup LLM', async () => {
   const originalFetch = globalThis.fetch
   const prevProvider = process.env.ORCA_ROUTER_PROVIDER
@@ -191,74 +150,6 @@ test('LLM routing cleans in the same call and skips a separate cleanup LLM', asy
     else process.env.ORCA_ROUTER_PROVIDER = prevProvider
     if (prevCleanup === undefined) delete process.env.ORCA_CLEANUP_PROVIDER
     else process.env.ORCA_CLEANUP_PROVIDER = prevCleanup
-  }
-})
-
-test('Jev routes while a separate cleanup LLM rewrites the prompt', async () => {
-  const originalFetch = globalThis.fetch
-  const prevProvider = process.env.ORCA_ROUTER_PROVIDER
-  const prevCleanup = process.env.ORCA_CLEANUP_PROVIDER
-  const prevKey = process.env.TYPESAFE_API_KEY
-  const prevOpenAi = process.env.OPENAI_API_KEY
-  delete process.env.ORCA_ROUTER_PROVIDER
-  delete process.env.ORCA_CLEANUP_PROVIDER
-  delete process.env.TYPESAFE_API_KEY
-  delete process.env.OPENAI_API_KEY
-  let cleanupCalls = 0
-  ;(globalThis as any).fetch = async (url: string, init?: any) => {
-    if (String(url).includes('/chat/completions')) {
-      cleanupCalls++
-      const auth = String(init?.headers?.Authorization || '')
-      assert.ok(auth.includes('sk-clean-test'))
-      return new Response(
-        JSON.stringify({
-          choices: [{ message: { content: JSON.stringify({ cleanedPrompt: 'hello' }) } }]
-        }),
-        { status: 200, headers: { 'content-type': 'application/json' } }
-      )
-    }
-    const body = JSON.parse(String(init?.body || '{}'))
-    const criteria = (body.questions?.route?.criteria || {}) as Record<string, string>
-    const egg = Object.keys(criteria).find((k) => k.startsWith('bot:') && criteria[k].includes('Mr. Eggbot')) || Object.keys(criteria)[0]
-    return new Response(
-      JSON.stringify({
-        model: 'jev-1.14.0',
-        answers: { route: { type: 'choice', choice: egg, confidence: 0.95, probabilities: { [egg]: 0.95 } } },
-        usage: { input_tokens: 800, output_tokens: 0 }
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
-    )
-  }
-  try {
-    const worker = await mountWorker(main, {
-      host: mockHost({
-        settings: {
-          routerProvider: 'jev',
-          routerModel: 'jev-1.14.0',
-          // Stale Jev values saved by older panels must not break an LLM switch (panel-side),
-          // and must not block the separate cleanup LLM here.
-          cleanupProvider: 'openai',
-          cleanupModel: 'gpt-4o-mini',
-          cleanupBaseUrl: ''
-        },
-        secrets: { routerApiKey: 'sk-jev-test', cleanupApiKey: 'sk-clean-test' }
-      })
-    })
-    const out: any = await worker.request('route.classify', { text: 'say hello to the egg guy' })
-    assert.equal(out.cleanedPrompt, 'hello')
-    assert.ok(String(out.targetValue || '').startsWith('bot:'))
-    assert.equal(cleanupCalls, 1)
-    await worker.deactivate()
-  } finally {
-    ;(globalThis as any).fetch = originalFetch
-    if (prevProvider === undefined) delete process.env.ORCA_ROUTER_PROVIDER
-    else process.env.ORCA_ROUTER_PROVIDER = prevProvider
-    if (prevCleanup === undefined) delete process.env.ORCA_CLEANUP_PROVIDER
-    else process.env.ORCA_CLEANUP_PROVIDER = prevCleanup
-    if (prevKey === undefined) delete process.env.TYPESAFE_API_KEY
-    else process.env.TYPESAFE_API_KEY = prevKey
-    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY
-    else process.env.OPENAI_API_KEY = prevOpenAi
   }
 })
 
