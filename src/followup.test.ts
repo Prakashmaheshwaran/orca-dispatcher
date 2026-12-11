@@ -35,14 +35,14 @@ function storedJob(fields: Partial<DispatchJob> = {}): DispatchJob {
   }
 }
 
-type Reply = { ok: true; result: unknown } | { ok: false; error: { message: string } }
+type Reply = { ok: true; result: unknown } | { ok: false; error: { code: string; message: string } }
 
 function ok(result: unknown = {}): Reply {
   return { ok: true, result }
 }
 
 function refused(message: string): Reply {
-  return { ok: false, error: { message } }
+  return { ok: false, error: { code: 'agent_unknown', message } }
 }
 
 function chatCli(sessions: string[]) {

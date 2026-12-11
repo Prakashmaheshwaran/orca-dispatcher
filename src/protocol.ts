@@ -44,6 +44,7 @@ export type DispatchJob = {
   submissionId?: string
   name: string
   mode: string
+  /** 'unknown' means Orca may already have acted and no receipt settled delivery. */
   status: string
   projectId?: string | null
   botId?: string | null
