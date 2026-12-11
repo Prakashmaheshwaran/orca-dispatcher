@@ -567,25 +567,6 @@ async function reconcileLiveStatus(orca: OrcaWorkerApi, force = false): Promise<
   }
 }
 
-/* ---------------- seeded shell cleanup ---------------- */
-
-async function closeSeededShell(worktreeId: string | undefined, slug: string, keepHandle?: string | null): Promise<void> {
-  if (!worktreeId) return
-  const { rc, parsed } = await runOrca(
-    ['terminal', 'list', '--worktree', 'id:' + worktreeId, '--include-visual-layouts', '--json'],
-    { timeoutMs: 60000 }
-  )
-  if (rc !== 0 || !parsed) return
-  const rows = dig(parsed, 'result', 'terminals') || []
-  for (const t of rows) {
-    const handle = t?.handle
-    if (!handle || handle === keepHandle) continue
-    if (t.agentIdentity) continue
-    if (slug && t.title !== slug) continue
-    await runOrca(['terminal', 'close', '--terminal', handle, '--tab', '--json'], { timeoutMs: 30000 })
-  }
-}
-
 /* ---------------- dispatcher terminal (bot mail identity) ---------------- */
 
 let dispatcherCache: string | null = null
@@ -726,6 +707,8 @@ function modelAttempts(job: DispatchJob): { mdl?: string; eff?: string; note: st
 }
 
 async function doWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: string): Promise<void> {
+  // Preserve Orca's worktree terminals. Launch receipts and visual layouts don't
+  // establish that a shell belongs to Dispatcher and is still unused.
   if (job.existingWorktree && job.worktreeId) {
     return launchInWorkspace(orca, job, agentPrompt, job.worktreeId)
   }
@@ -753,7 +736,6 @@ async function doWorktree(orca: OrcaWorkerApi, job: DispatchJob, agentPrompt: st
     ...recipient,
     error: null
   })
-  await closeSeededShell(wid, job.name, recipient.handle).catch(() => {})
 }
 
 function promptArgs(prompt: string): string[] {
@@ -792,9 +774,6 @@ async function launchInWorkspace(orca: OrcaWorkerApi, job: DispatchJob, agentPro
       note,
       error: null
     })
-    if (!floating && !job.existingWorktree) {
-      await closeSeededShell(wid, job.name, recipient.handle).catch(() => {})
-    }
     return
   }
 }
