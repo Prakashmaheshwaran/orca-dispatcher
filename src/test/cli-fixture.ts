@@ -13,7 +13,9 @@ export function mockOrcaCli(t: TestContext, results: Record<string, unknown>) {
     calls.push(args)
     const command = args.slice(0, 2).join(' ')
     assert.ok(Object.hasOwn(results, command), 'Unexpected CLI call: ' + args.join(' '))
-    callback(null, JSON.stringify({ result: results[command] }), '')
+    const fixture = results[command]
+    const result = typeof fixture === 'function' ? fixture(args) : fixture
+    callback(null, JSON.stringify({ result }), '')
     return new childProcess.ChildProcess()
   })
   syncBuiltinESMExports()

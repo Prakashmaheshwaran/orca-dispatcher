@@ -6,7 +6,7 @@ import type { TestContext } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
 import { assert, mockHost, mountWorker } from 'orca/testing'
 import type { JsonValue } from 'orca/worker'
-import type { DispatchJob, WorktreeT } from '../protocol'
+import type { AgentT, DispatchJob, ModelT, WorktreeT } from '../protocol'
 import * as main from '../worker'
 import { mockOrcaCli } from './cli-fixture'
 
@@ -54,7 +54,8 @@ class Element {
 
   classList = {
     contains: (name: string) => this.className.split(' ').includes(name),
-    toggle: (name: string, on: boolean) => {
+    remove: (name: string) => this.classList.toggle(name, false),
+    toggle: (name: string, on = !this.classList.contains(name)) => {
       const classes = this.className.split(' ').filter((c) => c && c !== name)
       if (on) classes.push(name)
       this.className = classes.join(' ')
@@ -85,10 +86,18 @@ class Element {
 }
 
 type Setup = {
-  selection?: Record<string, string>
+  selection?: Record<string, unknown>
   rows?: WorkspaceRow[]
   jobs?: DispatchJob[]
+  agents?: AgentT[]
+  models?: Record<string, ModelT[]>
   holdWorktrees?: boolean
+  holdModels?: boolean
+}
+
+type HeldReply = {
+  ready: Promise<unknown>
+  deliver(error?: Error): Promise<void>
 }
 
 export async function mountPanel(t: TestContext, catalog: typeof projects, setup: Setup = {}) {
@@ -97,8 +106,8 @@ export async function mountPanel(t: TestContext, catalog: typeof projects, setup
   const cli = mockOrcaCli(t, {
     'project list': { projects: catalog },
     'bot list': { bots: [] },
-    'agent installed': { agents: [{ id: 'fixture-agent', default: true }] },
-    'agent models': { models: [] },
+    'agent installed': { agents: setup.agents ?? [{ id: 'fixture-agent', default: true }] },
+    'agent models': (args: string[]) => ({ models: setup.models?.[args[args.indexOf('--agent') + 1]] ?? [] }),
     'worktree list': { worktrees: [] },
     'worktree create': { worktreeId: 'fixture-created', ...launch },
     'terminal list': { terminals: [] },
@@ -148,7 +157,10 @@ export async function mountPanel(t: TestContext, catalog: typeof projects, setup
   if (setup.selection) storage.set('od.selection', setup.selection)
   const dispatches: (JsonValue | undefined)[] = []
   const replies: Promise<unknown>[] = []
-  const catalogReads: { ready: Promise<unknown>; deliver(): Promise<void> }[] = []
+  const catalogReads: HeldReply[] = []
+  const modelReads: (HeldReply & { agent: string })[] = []
+  let modelRequested!: () => void
+  const firstModelRequest = new Promise<void>((resolve) => { modelRequested = resolve })
   const context = createContext({
     crypto: webcrypto,
     document: {
@@ -174,30 +186,42 @@ export async function mountPanel(t: TestContext, catalog: typeof projects, setup
           if (name === 'dispatch.send') dispatches.push(structuredClone(input))
           const reply = worker.request(name, input)
           replies.push(reply)
-          if (name !== 'worktrees.get' || !setup.holdWorktrees) return reply
+           const holdWorktrees = name === 'worktrees.get' && setup.holdWorktrees
+           const holdModels = name === 'models.get' && setup.holdModels
+           if (!holdWorktrees && !holdModels) return reply
 
-          // Hold delivery after asking the real worker so tests can reorder catalog snapshots.
-          let release!: () => void
-          const gate = new Promise<void>((resolve) => { release = resolve })
-          const held = Promise.all([reply, gate]).then(([value]) => value)
-          catalogReads.push({
-            ready: reply,
-            async deliver() {
-              release()
-              await held
-              await nextTurn()
-            }
-          })
-          return held
+           // Hold delivery after asking the real worker so tests can reorder catalog snapshots.
+           let release!: (error?: Error) => void
+           const gate = new Promise<Error | undefined>((resolve) => { release = resolve })
+           const held = Promise.all([reply, gate]).then(([value, error]) => {
+             if (error) throw error
+             return value
+           })
+           const delivery: HeldReply = {
+             ready: reply,
+             async deliver(error) {
+               release(error)
+               if (error) await assert.rejects(held, error)
+               else await held
+               await nextTurn()
+             }
+           }
+           if (holdWorktrees) catalogReads.push(delivery)
+           else {
+             modelReads.push({ ...delivery, agent: (input as { agent: string }).agent })
+             modelRequested()
+           }
+           return held
         }
       }
     }
   })
-  await runInContext(script, context)
+  const startup = runInContext(script, context)
+  await (setup.holdModels ? firstModelRequest : startup)
   await nextTurn()
   const launches = () => cli.filter(([group, verb]) =>
     (group === 'worktree' && verb === 'create') || (group === 'agent' && verb === 'launch'))
-  return { catalogReads, cli, context, dispatches, element, launches, replies, storage, worker }
+  return { catalogReads, cli, context, dispatches, element, launches, modelReads, replies, storage, worker }
 }
 
 // Immediate fixture replies settle in one turn. Worktree delivery can also be controlled explicitly.
