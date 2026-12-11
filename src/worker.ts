@@ -950,7 +950,9 @@ async function dispatchSend(orca: OrcaWorkerApi, input: DispatchInput): Promise<
   if (mode === 'bot') {
     const bots = await fetchBots()
     const ref = String(input.botId || input.botName || '')
-    const bot = bots.find((b) => ref && (b.id === ref || b.name === ref))
+    const bot = input.botId
+      ? bots.find((b) => b.id === ref)
+      : bots.find((b) => ref && (b.id === ref || b.name === ref))
     if (!bot) throw new Error('unknown bot: ' + ref)
     if (bot.paused) throw new Error('bot is paused: ' + bot.name)
     job.botId = bot.id
