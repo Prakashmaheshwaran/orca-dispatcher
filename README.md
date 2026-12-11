@@ -79,10 +79,10 @@ itself.
 
 ## Classifier routing (optional, Jev)
 
-**Configure it in the UI:** open the panel's **Classifier (Jev)** section
-(or Settings → Plugins → Dispatcher for provider/model/threshold) and
-paste your key there — it's stored in the plugin's encrypted secrets
-store, never in the repo. The section's **Test routing** button verifies
+**Configure it in the UI:** open the panel's **Routing & cleanup**
+section (or Settings → Plugins → Dispatcher for provider/model/threshold)
+and paste your key there — it's stored in the plugin's encrypted secrets
+store, never in the repo. The section's **Test** button verifies
 the key end-to-end. Typing a task then suggests its target — project,
 bot, or floating window — in a chip above the composer, and dispatch
 follows the chip. Manual cycling/picking always overrides and teaches

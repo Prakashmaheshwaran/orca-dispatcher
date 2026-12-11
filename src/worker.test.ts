@@ -145,6 +145,55 @@ test('LLM provider returns a generative cleaned prompt', async () => {
   }
 })
 
+test('LLM routing cleans in the same call and skips a separate cleanup LLM', async () => {
+  const originalFetch = globalThis.fetch
+  const prevProvider = process.env.ORCA_ROUTER_PROVIDER
+  const prevCleanup = process.env.ORCA_CLEANUP_PROVIDER
+  delete process.env.ORCA_ROUTER_PROVIDER
+  delete process.env.ORCA_CLEANUP_PROVIDER
+  let chatCalls = 0
+  ;(globalThis as any).fetch = async (url: string) => {
+    if (!String(url).includes('/chat/completions')) return new Response('{}', { status: 404 })
+    chatCalls++
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({ target: 'floating', confidence: 0.9 })
+            }
+          }
+        ]
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    )
+  }
+  try {
+    const worker = await mountWorker(main, {
+      host: mockHost({
+        settings: {
+          routerProvider: 'openai',
+          routerModel: 'gpt-4o-mini',
+          cleanupProvider: 'openrouter',
+          cleanupModel: 'meta/muse-ember-1.1:free',
+          cleanupBaseUrl: ''
+        },
+        secrets: { routerApiKey: 'sk-openai-test', cleanupApiKey: 'sk-clean-test' }
+      })
+    })
+    const out: any = await worker.request('route.classify', { text: 'fix the login bug' })
+    assert.equal(out.targetValue, 'floating')
+    assert.equal(chatCalls, 1)
+    await worker.deactivate()
+  } finally {
+    ;(globalThis as any).fetch = originalFetch
+    if (prevProvider === undefined) delete process.env.ORCA_ROUTER_PROVIDER
+    else process.env.ORCA_ROUTER_PROVIDER = prevProvider
+    if (prevCleanup === undefined) delete process.env.ORCA_CLEANUP_PROVIDER
+    else process.env.ORCA_CLEANUP_PROVIDER = prevCleanup
+  }
+})
+
 test('Jev routes while a separate cleanup LLM rewrites the prompt', async () => {
   const originalFetch = globalThis.fetch
   const prevProvider = process.env.ORCA_ROUTER_PROVIDER

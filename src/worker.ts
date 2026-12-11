@@ -1134,8 +1134,10 @@ async function classifyRoute(orca: OrcaWorkerApi, text: string, hasAtt: boolean)
   if (rewriteOk(text, result.cleanedPrompt)) {
     cleanedPrompt = String(result.cleanedPrompt).trim()
   } else if (
-    ['openai', 'openrouter', 'ollama'].includes(cleanupCfg.provider) &&
-    !(cleanupCfg.provider === provider && cleanupCfg.model && cleanupCfg.model === cfg.model)
+    // Jev only routes; an LLM router already cleans in the same call, so a
+    // separately configured cleanup LLM is only used with Jev.
+    provider === 'jev' &&
+    ['openai', 'openrouter', 'ollama'].includes(cleanupCfg.provider)
   ) {
     const llmCleaned = await cleanupPromptLLM(text, opt ? opt.label : result.choice, cleanupCfg, cfg.timeoutMs)
     if (rewriteOk(text, llmCleaned)) cleanedPrompt = String(llmCleaned).trim()

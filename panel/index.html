@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <style>
       * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
       html, body { height: 100%; }
       body {
         margin: 0; padding: 14px;
@@ -74,6 +75,104 @@
       .colGap { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
       .fieldLabel { display: block; font-size: 12px; color: color-mix(in srgb, currentColor 60%, transparent); margin-bottom: 4px; }
       .modelList { max-height: 170px; overflow-y: auto; border: 1px solid color-mix(in srgb, currentColor 14%, transparent); border-radius: 10px; padding: 4px; }
+      /* Classifier & cleanup settings */
+      #classifierDetails > summary {
+        list-style: none; display: flex; align-items: center; gap: 7px;
+        margin-top: 2px; padding: 6px 2px;
+      }
+      #classifierDetails > summary::-webkit-details-marker { display: none; }
+      .cfgChevron { display: inline-block; width: 12px; text-align: center; opacity: .55; transition: transform .15s ease; }
+      #classifierDetails[open] .cfgChevron { transform: rotate(90deg); }
+      .cfgHeadTitle { font-weight: 600; }
+      .cfgHeadState {
+        margin-left: auto; min-width: 0; max-width: 62%;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-size: 11.5px; font-weight: 500; color: color-mix(in srgb, currentColor 55%, transparent);
+      }
+      .cfgStack { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+      .cfgCard {
+        display: flex; flex-direction: column; gap: 10px;
+        padding: 12px; border-radius: 14px;
+        border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+        background: color-mix(in srgb, currentColor 3.5%, transparent);
+      }
+      .cfgCardHead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+      .cfgCardHead > div { min-width: 0; }
+      .cfgCardTitle { font-size: 13px; font-weight: 600; }
+      .cfgHint { margin: 3px 0 0; font-size: 11.5px; line-height: 1.4; color: color-mix(in srgb, currentColor 55%, transparent); }
+      .cfgGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
+      @media (max-width: 620px) { .cfgGrid { grid-template-columns: minmax(0, 1fr); } }
+      .vStack { display: flex; flex-direction: column; gap: 10px; }
+      .cfgField { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+      .cfgField .cfgLabel { font-size: 11.5px; font-weight: 500; color: color-mix(in srgb, currentColor 60%, transparent); }
+      .cfgField input, .cfgField select { padding: 7px 10px; border-radius: 9px; max-width: 640px; }
+      .cfgNote { font-size: 11px; line-height: 1.35; color: color-mix(in srgb, currentColor 50%, transparent); }
+      .cfgNote.warn { color: #ffd479; }
+      .keyRow { display: flex; gap: 6px; align-items: center; max-width: 640px; }
+      .keyRow input { flex: 1; min-width: 0; }
+      .keyClear {
+        flex: none; padding: 6px 9px; border-radius: 8px; font-size: 11.5px;
+        border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+        color: color-mix(in srgb, currentColor 65%, transparent);
+      }
+      .keyClear:hover { color: #ffb4b4; border-color: color-mix(in srgb, #ff6b6b 45%, transparent); }
+      .statePill {
+        flex: none; display: inline-flex; align-items: center; gap: 5px;
+        padding: 2px 8px; border-radius: 999px;
+        font-size: 11px; font-weight: 600;
+        border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+        color: color-mix(in srgb, currentColor 60%, transparent);
+      }
+      .statePill.ok { color: #7ddc93; border-color: rgba(125,220,147,.28); background: rgba(125,220,147,.09); }
+      .statePill.ok::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+      .statePill.warn { color: #ffd479; border-color: rgba(255,212,121,.28); background: rgba(255,212,121,.08); }
+      .statePill.warn::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+      .seg {
+        display: flex; gap: 3px; padding: 3px; width: fit-content; max-width: 100%;
+        border-radius: 10px; overflow-x: auto;
+        border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+        background: color-mix(in srgb, currentColor 6%, transparent);
+      }
+      .segOpt {
+        flex: none; padding: 5px 11px; border-radius: 7px; white-space: nowrap;
+        font-size: 12px; font-weight: 500; color: color-mix(in srgb, currentColor 58%, transparent);
+      }
+      .segOpt:hover { color: color-mix(in srgb, currentColor 85%, transparent); }
+      .segOpt.active {
+        background: color-mix(in srgb, currentColor 13%, transparent); color: currentColor;
+        box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 10%, transparent);
+      }
+      .cfgAdv { margin: 0; }
+      .cfgAdv > summary {
+        list-style: none; display: inline-flex; align-items: center; gap: 6px; width: fit-content;
+        padding: 2px 0; font-size: 11.5px; font-weight: 500;
+        color: color-mix(in srgb, currentColor 55%, transparent);
+      }
+      .cfgAdv > summary::-webkit-details-marker { display: none; }
+      .cfgAdv > summary::before { content: '›'; display: inline-block; transition: transform .15s ease; }
+      .cfgAdv[open] > summary::before { transform: rotate(90deg); }
+      .cfgAdvBody { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+      .cfgFooter { display: flex; align-items: center; gap: 8px; }
+      .cfgStatus { flex: 1; min-width: 0; font-size: 11.5px; color: color-mix(in srgb, currentColor 55%, transparent); }
+      .cfgStatus.ok { color: #7ddc93; }
+      .cfgStatus.bad { color: #ffb4b4; }
+      .switch { position: relative; flex: none; display: inline-flex; padding-top: 2px; cursor: pointer; }
+      .switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+      .switchTrack {
+        position: relative; width: 36px; height: 20px; border-radius: 999px;
+        background: color-mix(in srgb, currentColor 12%, transparent);
+        border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+        transition: background .15s ease, border-color .15s ease;
+      }
+      .switchTrack::after {
+        content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%;
+        background: color-mix(in srgb, currentColor 65%, transparent);
+        transition: transform .15s ease, background .15s ease;
+      }
+      .switch input:checked + .switchTrack { background: #2f7d3a; border-color: #2f7d3a; }
+      .switch input:checked + .switchTrack::after { transform: translateX(16px); background: #fff; }
+      .switch input:focus-visible + .switchTrack { outline: 2px solid rgba(79,124,255,.5); outline-offset: 2px; }
+      .srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
       .composer {
         margin-top: 12px; border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 16px; padding: 12px;
         background: color-mix(in srgb, currentColor 5%, transparent);
@@ -97,6 +196,7 @@
       .btnSec { padding: 8px 16px; border-radius: 10px; background: #2f7d3a; color: #fff; font-weight: 600; }
       .btnSec:hover { background: #359146; }
       .ghostBtn { padding: 8px 12px; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 10px; }
+      .ghostBtn:disabled { opacity: .4; cursor: default; }
       .rowFlex { display: flex; gap: 8px; }
       .rowFlex > div { flex: 1; min-width: 0; }
       .dispatchBtn {
@@ -171,73 +271,113 @@
     </details>
 
     <details id="classifierDetails">
-      <summary>Classifier &amp; cleanup <span class="muted xs" id="routerSummary">…</span></summary>
-      <div class="colGap">
-        <div>
-          <label class="fieldLabel" for="routerProviderSel">Provider</label>
-          <select id="routerProviderSel">
-            <option value="jev">Jev (TypeSafe)</option>
-            <option value="openai">OpenAI</option>
-            <option value="openrouter">OpenRouter</option>
-            <option value="ollama">Ollama (local)</option>
-            <option value="off">Off</option>
-          </select>
-          <div class="muted xs" style="margin-top:4px">Jev (TypeSafe) = fast routing only, no text generation. OpenAI / OpenRouter / Ollama = LLM routing <b>plus</b> generative prompt cleanup. Open this dropdown to switch — the Model, API key and Base URL fields below then apply to that LLM.</div>
-        </div>
-        <div>
-          <label class="fieldLabel" for="routerKeyInput">API key</label>
-          <input id="routerKeyInput" type="password" autocomplete="off" placeholder="Leave blank to keep the saved key" />
-          <div class="muted xs" id="routerKeyState" style="margin-top:4px"></div>
-        </div>
-        <div>
-          <label class="fieldLabel" for="routerModelInput">Model</label>
-          <input id="routerModelInput" type="text" placeholder="jev-1.14.0" />
-          <div class="muted xs" style="margin-top:4px">For Jev leave as jev-1.14.0. For an LLM use e.g. gpt-4o-mini — it then also cleans the prompt generatively.</div>
-        </div>
-        <div>
-          <label class="fieldLabel" for="routerBaseInput">Base URL (optional override)</label>
-          <input id="routerBaseInput" type="text" placeholder="Provider default — leave empty" />
-        </div>
-        <div>
-          <label class="fieldLabel" for="cleanupProviderSel">Prompt cleanup LLM (optional, works with Jev routing)</label>
-          <select id="cleanupProviderSel">
-            <option value="off">Off (rule-based cleanup only)</option>
-            <option value="openai">OpenAI</option>
-            <option value="openrouter">OpenRouter</option>
-            <option value="ollama">Ollama (local)</option>
-          </select>
-          <div class="muted xs" style="margin-top:4px">Keep Jev above for routing and set this LLM only to remove addressing words (“say hello to …” → “hello”). Jev itself cannot generate text. Leave Off to keep rule-based cleanup.</div>
-        </div>
-        <div>
-          <label class="fieldLabel" for="cleanupKeyInput">Cleanup API key</label>
-          <input id="cleanupKeyInput" type="password" autocomplete="off" placeholder="Leave blank to keep the saved cleanup key" />
-          <div class="muted xs" id="cleanupKeyState" style="margin-top:4px"></div>
-        </div>
-        <div>
-          <label class="fieldLabel" for="cleanupModelInput">Cleanup model</label>
-          <input id="cleanupModelInput" type="text" placeholder="gpt-4o-mini" />
-        </div>
-        <div>
-          <label class="fieldLabel" for="cleanupBaseInput">Cleanup Base URL (optional override)</label>
-          <input id="cleanupBaseInput" type="text" placeholder="Provider default — leave empty" />
-        </div>
-        <div class="rowFlex">
-          <div>
-            <label class="fieldLabel" for="routerThresholdInput">Min confidence (0–1)</label>
-            <input id="routerThresholdInput" type="number" step="0.05" min="0" max="1" />
+      <summary>
+        <span class="cfgChevron" aria-hidden="true">›</span>
+        <span class="cfgHeadTitle">Routing &amp; cleanup</span>
+        <span class="cfgHeadState" id="routerSummary">…</span>
+      </summary>
+      <div class="cfgStack">
+        <section class="cfgCard">
+          <div class="cfgCardHead">
+            <div>
+              <div class="cfgCardTitle">Classifier</div>
+              <p class="cfgHint" id="routerProviderHint">Fast routing only.</p>
+            </div>
+            <span class="statePill" id="routerStatePill"></span>
           </div>
-          <div>
-            <label class="fieldLabel" for="routerTimeoutInput">Timeout (seconds)</label>
-            <input id="routerTimeoutInput" type="number" step="0.5" min="0.5" max="10" />
+          <div class="seg" id="routerProviderSeg" role="radiogroup" aria-label="Classifier provider">
+            <button type="button" class="segOpt" data-value="jev" role="radio" aria-checked="false">Jev</button>
+            <button type="button" class="segOpt" data-value="openai" role="radio" aria-checked="false">OpenAI</button>
+            <button type="button" class="segOpt" data-value="openrouter" role="radio" aria-checked="false">OpenRouter</button>
+            <button type="button" class="segOpt" data-value="ollama" role="radio" aria-checked="false">Ollama</button>
+            <button type="button" class="segOpt" data-value="off" role="radio" aria-checked="false">Off</button>
           </div>
-        </div>
-        <div class="rowFlex" style="align-items:center">
+          <div class="cfgGrid" id="routerLlmFields">
+            <label class="cfgField">
+              <span class="cfgLabel">Model</span>
+              <input id="routerModelInput" type="text" placeholder="jev-1.14.0" />
+              <span class="cfgNote" id="routerModelNote"></span>
+            </label>
+            <div class="cfgField">
+              <span class="cfgLabel">API key</span>
+              <div class="keyRow">
+                <input id="routerKeyInput" type="password" autocomplete="off" placeholder="Paste API key" />
+                <button type="button" class="keyClear" id="routerClearKeyBtn" hidden>Clear</button>
+              </div>
+              <span class="cfgNote" id="routerKeyState"></span>
+            </div>
+          </div>
+          <details class="cfgAdv" id="routerAdvanced">
+            <summary>Advanced</summary>
+            <div class="cfgAdvBody">
+              <label class="cfgField">
+                <span class="cfgLabel">Base URL override</span>
+                <input id="routerBaseInput" type="text" placeholder="Provider default — leave empty" />
+              </label>
+              <div class="cfgGrid">
+                <label class="cfgField">
+                  <span class="cfgLabel">Min confidence (0–1)</span>
+                  <input id="routerThresholdInput" type="number" step="0.05" min="0" max="1" />
+                </label>
+                <label class="cfgField">
+                  <span class="cfgLabel">Timeout (seconds)</span>
+                  <input id="routerTimeoutInput" type="number" step="0.5" min="0.5" max="10" />
+                </label>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <section class="cfgCard" id="cleanupCard">
+          <div class="cfgCardHead">
+            <div>
+              <div class="cfgCardTitle">Prompt cleanup</div>
+              <p class="cfgHint" id="cleanupHint"></p>
+            </div>
+            <label class="switch" id="cleanupSwitchWrap" title="Use an LLM to remove addressing words">
+              <input type="checkbox" id="cleanupToggle" />
+              <span class="switchTrack" aria-hidden="true"></span>
+              <span class="srOnly">Use an LLM for prompt cleanup</span>
+            </label>
+          </div>
+          <div id="cleanupFields" class="vStack" hidden>
+            <div class="seg" id="cleanupProviderSeg" role="radiogroup" aria-label="Cleanup provider">
+              <button type="button" class="segOpt" data-value="openai" role="radio" aria-checked="false">OpenAI</button>
+              <button type="button" class="segOpt" data-value="openrouter" role="radio" aria-checked="false">OpenRouter</button>
+              <button type="button" class="segOpt" data-value="ollama" role="radio" aria-checked="false">Ollama</button>
+            </div>
+            <div class="cfgGrid">
+              <label class="cfgField">
+                <span class="cfgLabel">Model</span>
+                <input id="cleanupModelInput" type="text" placeholder="gpt-4o-mini" />
+                <span class="cfgNote" id="cleanupModelNote"></span>
+              </label>
+              <div class="cfgField">
+                <span class="cfgLabel">API key</span>
+                <div class="keyRow">
+                  <input id="cleanupKeyInput" type="password" autocomplete="off" placeholder="Paste API key" />
+                  <button type="button" class="keyClear" id="cleanupClearKeyBtn" hidden>Clear</button>
+                </div>
+                <span class="cfgNote" id="cleanupKeyState"></span>
+              </div>
+            </div>
+            <details class="cfgAdv">
+              <summary>Advanced</summary>
+              <div class="cfgAdvBody">
+                <label class="cfgField">
+                  <span class="cfgLabel">Base URL override</span>
+                  <input id="cleanupBaseInput" type="text" placeholder="Provider default — leave empty" />
+                </label>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <div class="cfgFooter">
+          <span class="cfgStatus" id="routerStatus" role="status"></span>
+          <button type="button" class="ghostBtn" id="routerTestBtn" title="Saves the form, then classifies a sample task">Test</button>
           <button type="button" class="btnSec" id="routerSaveBtn">Save</button>
-          <button type="button" class="ghostBtn" id="routerTestBtn">Test routing</button>
-          <button type="button" class="ghostBtn" id="routerClearKeyBtn" hidden>Clear saved key</button>
-          <button type="button" class="ghostBtn" id="cleanupClearKeyBtn" hidden>Clear cleanup key</button>
         </div>
-        <div class="muted xs" id="routerStatus"></div>
       </div>
     </details>
 
@@ -706,6 +846,7 @@
         $('classifierDetails').style.display = routeMode === 'auto' ? '' : 'none'
         $('targetRow').style.display = routeMode === 'auto' ? 'none' : ''
         $('modelDetails').style.display = routeMode === 'auto' ? 'none' : ''
+        if (routeMode === 'auto') renderAutoSummary()
       }
       function clearRoute() {
         routeTarget = null
@@ -764,67 +905,201 @@
         routeTimer = setTimeout(() => { void classifyRoute() }, 300)
       }
 
-      const PROVIDER_HINTS = {
-        jev: { model: 'jev-1.14.0', base: 'Provider default — leave empty' },
-        openai: { model: 'gpt-4o-mini', base: 'Provider default — leave empty' },
-        openrouter: { model: 'e.g. openai/gpt-4o-mini', base: 'Provider default — leave empty' },
-        ollama: { model: 'e.g. llama3.1', base: 'Provider default — leave empty' },
-        off: { model: '', base: 'Provider default — leave empty' }
+      const ROUTER_META = {
+        jev: {
+          label: 'Jev',
+          model: 'jev-1.14.0',
+          hint: 'Fast routing only — Jev can’t rewrite prompts.',
+          modelNote: 'Usually keep the default model id.'
+        },
+        openai: {
+          label: 'OpenAI',
+          model: 'gpt-4o-mini',
+          hint: 'Routes and rewrites the prompt in one call.',
+          modelNote: 'Any chat model works — small is enough.'
+        },
+        openrouter: {
+          label: 'OpenRouter',
+          model: 'openai/gpt-4o-mini',
+          hint: 'Routes and rewrites the prompt in one call.',
+          modelNote: 'Use a provider/model id.'
+        },
+        ollama: {
+          label: 'Ollama',
+          model: 'llama3.1',
+          hint: 'Runs on this machine — routes and rewrites in one call.',
+          modelNote: 'Name of a model you have pulled.'
+        },
+        off: {
+          label: 'Off',
+          model: '',
+          hint: 'No classifier — you pick the target every time.',
+          modelNote: ''
+        }
       }
       const PROVIDER_BASES = { jev: 'https://api.typesafe.ai', openai: 'https://api.openai.com/v1', openrouter: 'https://openrouter.ai/api/v1', ollama: 'http://127.0.0.1:11434/v1' }
-      function syncProviderHints(clearStale) {
-        const rp = $('routerProviderSel').value
-        const rh = PROVIDER_HINTS[rp] || PROVIDER_HINTS.jev
-        $('routerModelInput').placeholder = rh.model
-        $('routerBaseInput').placeholder = rh.base
+      let lastCleanupProvider = 'openai'
+      let routerHasKey = false
+      let cleanupHasKey = false
+      const routerModelDrafts = {}
+      const cleanupModelDrafts = {}
+      function providerLabel(v) { return (ROUTER_META[v] || ROUTER_META.jev).label }
+      function activeSegValue(id) {
+        const b = document.querySelector('#' + id + ' .segOpt.active')
+        return b ? b.dataset.value : ''
+      }
+      function setSegValue(id, value) {
+        document.querySelectorAll('#' + id + ' .segOpt').forEach((b) => {
+          const on = b.dataset.value === value
+          b.classList.toggle('active', on)
+          b.setAttribute('aria-checked', String(on))
+        })
+      }
+      function routerProviderValue() { return activeSegValue('routerProviderSeg') || 'jev' }
+      function cleanupProviderValue() { return activeSegValue('cleanupProviderSeg') || lastCleanupProvider }
+      function switchRouterProvider(next) {
+        const prev = routerProviderValue()
+        if (prev) routerModelDrafts[prev] = $('routerModelInput').value.trim()
+        setSegValue('routerProviderSeg', next)
+        const meta = ROUTER_META[next] || ROUTER_META.jev
+        const draft = routerModelDrafts[next]
+        $('routerModelInput').value = next === 'off' ? '' : draft !== undefined ? draft : meta.model
+      }
+      function switchCleanupProvider(next) {
+        const prev = cleanupProviderValue()
+        if (prev) cleanupModelDrafts[prev] = $('cleanupModelInput').value.trim()
+        lastCleanupProvider = next
+        setSegValue('cleanupProviderSeg', next)
+        const meta = ROUTER_META[next] || ROUTER_META.openai
+        const draft = cleanupModelDrafts[next]
+        $('cleanupModelInput').value = draft !== undefined ? draft : meta.model
+      }
+      function setRouterStatus(text, kind) {
+        const el = $('routerStatus')
+        el.textContent = text || ''
+        el.className = 'cfgStatus' + (kind ? ' ' + kind : '')
+      }
+      function renderRouterPill(provider, hasKey) {
+        const pill = $('routerStatePill')
+        if (provider === 'off') { pill.hidden = true; return }
+        pill.hidden = false
+        if (!hasKey) { pill.textContent = 'No key'; pill.className = 'statePill warn'; return }
+        if (provider !== 'jev' && !$('routerModelInput').value.trim()) {
+          pill.textContent = 'No model'; pill.className = 'statePill warn'; return
+        }
+        pill.textContent = 'Ready'
+        pill.className = 'statePill ok'
+      }
+      function refreshRouterSummary() {
+        const provider = routerProviderValue()
+        let summary = providerLabel(provider)
+        if (provider !== 'off') {
+          summary += ' · ' + ($('routerModelInput').value.trim() || 'no model')
+          if (!routerHasKey) summary += ' · no key'
+          if (provider === 'jev' && $('cleanupToggle').checked) {
+            summary += cleanupHasKey || cleanupProviderValue() === 'ollama' ? ' · LLM cleanup' : ' · cleanup key missing'
+          }
+        }
+        $('routerSummary').textContent = summary
+      }
+      function keyStateText(provider, hasKey, source, isCleanup) {
+        if (provider === 'ollama' && source !== 'saved in plugin') return 'Local Ollama usually needs no key.'
+        if (hasKey && source === 'environment') return 'Using a key from your environment.'
+        if (hasKey) return 'Saved in this plugin’s encrypted secrets.'
+        return isCleanup ? 'No key saved — cleanup falls back to rules.' : 'No key saved — routing stays unavailable.'
+      }
+      function syncRouterUi(clearStale) {
+        const rp = routerProviderValue()
+        const meta = ROUTER_META[rp] || ROUTER_META.jev
+        $('routerProviderHint').textContent = meta.hint
+        $('routerModelInput').placeholder = meta.model
+        $('routerModelNote').textContent = meta.modelNote
+        $('routerBaseInput').placeholder = 'Provider default — leave empty'
+        const routerOn = rp !== 'off'
+        $('routerLlmFields').hidden = !routerOn
+        $('routerAdvanced').hidden = !routerOn
+        $('routerTestBtn').disabled = !routerOn
         if (clearStale) {
-          if (rp !== 'jev' && $('routerModelInput').value.trim() === 'jev-1.14.0') $('routerModelInput').value = ''
           const bv = $('routerBaseInput').value.trim().replace(/\/+$/, '')
           if (bv && bv !== (PROVIDER_BASES[rp] || '') && Object.values(PROVIDER_BASES).includes(bv)) $('routerBaseInput').value = ''
         }
-        const cp = $('cleanupProviderSel').value
-        const ch = PROVIDER_HINTS[cp] || PROVIDER_HINTS.off
-        $('cleanupModelInput').placeholder = cp === 'off' ? 'gpt-4o-mini' : ch.model
-        $('cleanupBaseInput').placeholder = ch.base
+
+        const cp = cleanupProviderValue()
+        const cm = ROUTER_META[cp] || ROUTER_META.openai
+        $('cleanupModelInput').placeholder = cm.model || 'gpt-4o-mini'
+        $('cleanupModelNote').textContent = cm.modelNote || 'Any chat model works.'
+        $('cleanupBaseInput').placeholder = 'Provider default — leave empty'
         if (clearStale) {
           const cv = $('cleanupBaseInput').value.trim().replace(/\/+$/, '')
           if (cv && cv !== (PROVIDER_BASES[cp] || '') && Object.values(PROVIDER_BASES).includes(cv)) $('cleanupBaseInput').value = ''
+        }
+
+        const cleanupAvailable = rp === 'jev'
+        $('cleanupSwitchWrap').hidden = !cleanupAvailable
+        const on = cleanupAvailable && $('cleanupToggle').checked
+        $('cleanupFields').hidden = !on
+        if (!cleanupAvailable) {
+          $('cleanupHint').textContent = rp === 'off'
+            ? 'Turn the classifier on to use prompt cleanup.'
+            : 'Included — ' + providerLabel(rp) + ' rewrites the prompt in the same call.'
+        } else {
+          $('cleanupHint').textContent = on
+            ? 'An LLM strips addressing words (“say hi to…” → “hi”) before dispatch.'
+            : 'Rules only — strips “ask X to…” without calling an LLM.'
         }
       }
       async function loadRouterConfig() {
         try {
           const cfg = await orca.plugin.request('router.config.get')
           if (!cfg) return
-          $('routerProviderSel').value = cfg.provider || 'jev'
-          $('routerModelInput').value = cfg.model || ''
+          const provider = cfg.provider || 'jev'
+          const providerMeta = ROUTER_META[provider] || ROUTER_META.jev
+          setSegValue('routerProviderSeg', provider)
+          const modelValue = cfg.model || providerMeta.model
+          $('routerModelInput').value = modelValue
+          routerModelDrafts[provider] = modelValue
           $('routerBaseInput').value = cfg.baseUrl || ''
           $('routerThresholdInput').value = String(cfg.threshold ?? 0.6)
           $('routerTimeoutInput').value = String(cfg.timeoutSec ?? 2.5)
-          $('routerKeyState').textContent = cfg.hasKey
-            ? 'Key saved (' + (cfg.keySource || 'plugin') + ')'
-            : 'No key — classifier unavailable until saved here or set in environment'
-          $('routerClearKeyBtn').hidden = !(cfg.hasKey && cfg.keySource === 'saved in plugin')
-          $('cleanupProviderSel').value = cfg.cleanupProvider || 'off'
-          $('cleanupModelInput').value = cfg.cleanupModel || ''
+
+          routerHasKey = !!cfg.hasKey
+          const keySource = cfg.keySource || null
+          $('routerKeyInput').value = ''
+          $('routerKeyInput').placeholder = cfg.hasKey ? 'Saved — paste a new key to replace' : 'Paste API key'
+          $('routerKeyState').textContent = keyStateText(provider, routerHasKey, keySource, false)
+          $('routerKeyState').classList.toggle('warn', !routerHasKey)
+          $('routerClearKeyBtn').hidden = !(cfg.hasKey && keySource === 'saved in plugin')
+
+          const savedCleanup = cfg.cleanupProvider && cfg.cleanupProvider !== 'off' ? cfg.cleanupProvider : ''
+          cleanupHasKey = !!cfg.cleanupHasKey
+          if (savedCleanup) lastCleanupProvider = savedCleanup
+          const cleanupMeta = ROUTER_META[savedCleanup || lastCleanupProvider] || ROUTER_META.openai
+          $('cleanupToggle').checked = !!savedCleanup
+          setSegValue('cleanupProviderSeg', savedCleanup || lastCleanupProvider)
+          $('cleanupModelInput').value = cfg.cleanupModel || cleanupMeta.model
+          cleanupModelDrafts[savedCleanup || lastCleanupProvider] = $('cleanupModelInput').value
           $('cleanupBaseInput').value = cfg.cleanupBaseUrl || ''
-          $('cleanupKeyState').textContent = cfg.cleanupProvider && cfg.cleanupProvider !== 'off'
-            ? (cfg.cleanupHasKey ? 'Cleanup key saved (' + (cfg.cleanupKeySource || 'plugin') + ')' : 'No cleanup key — set one here or in environment (OPENAI_API_KEY / OPENROUTER_API_KEY)')
-            : 'Off — rule-based cleanup only'
+          $('cleanupKeyInput').value = ''
+          $('cleanupKeyInput').placeholder = cfg.cleanupHasKey ? 'Saved — paste a new key to replace' : 'Paste API key'
+          $('cleanupKeyState').textContent = keyStateText(savedCleanup || lastCleanupProvider, !!cfg.cleanupHasKey, cfg.cleanupKeySource || null, true)
+          $('cleanupKeyState').classList.toggle('warn', !!savedCleanup && !cfg.cleanupHasKey)
           $('cleanupClearKeyBtn').hidden = !(cfg.cleanupHasKey && cfg.cleanupKeySource === 'saved in plugin')
-          syncProviderHints(false)
-          let summary = cfg.provider === 'off' ? 'Off' : cfg.provider + ' · ' + (cfg.model || 'no model') + (cfg.hasKey ? '' : ' · no key')
-          if (cfg.cleanupProvider && cfg.cleanupProvider !== 'off') summary += ' · cleanup: ' + cfg.cleanupProvider + '/' + (cfg.cleanupModel || 'no model')
-          $('routerSummary').textContent = summary
-        } catch {}
+
+          renderRouterPill(provider, routerHasKey)
+          refreshRouterSummary()
+          syncRouterUi(false)
+        } catch {
+          $('routerSummary').textContent = 'Settings unavailable'
+        }
       }
       async function saveRouterConfig(extra) {
         const input = {
-          provider: $('routerProviderSel').value,
+          provider: routerProviderValue(),
           model: $('routerModelInput').value.trim(),
           baseUrl: $('routerBaseInput').value.trim(),
           threshold: parseFloat($('routerThresholdInput').value),
           timeoutSec: parseFloat($('routerTimeoutInput').value),
-          cleanupProvider: $('cleanupProviderSel').value,
+          cleanupProvider: $('cleanupToggle').checked ? cleanupProviderValue() : 'off',
           cleanupModel: $('cleanupModelInput').value.trim(),
           cleanupBaseUrl: $('cleanupBaseInput').value.trim()
         }
@@ -841,16 +1116,30 @@
         return cfg
       }
       async function testRouting() {
-        const status = $('routerStatus')
-        status.textContent = 'Testing…'
+        setRouterStatus('Saving…')
+        try {
+          await saveRouterConfig()
+        } catch (e) {
+          setRouterStatus('Save failed: ' + (e && e.message ? e.message : String(e)), 'bad')
+          return
+        }
+        if (routerProviderValue() === 'off') {
+          setRouterStatus('Classifier is off.', 'bad')
+          return
+        }
+        setRouterStatus('Testing…')
         try {
           const testText = 'ask Pocket Log to log my lunch please'
           const data = await orca.plugin.request('route.classify', { text: testText, hasAttachments: false })
-          if (data && data.targetValue) status.textContent = 'Works — routes to ' + data.label + ' (' + Math.round((data.confidence || 0) * 100) + '%)' + (data.cleanedPrompt && data.cleanedPrompt !== testText ? ' · cleaned: "' + data.cleanedPrompt + '"' : '')
-          else if (data && data.suggestedValue) status.textContent = 'Reachable — suggestion ' + data.label + ' is below threshold'
-          else status.textContent = 'Unavailable' + (data && data.detail ? ': ' + data.detail : data && data.reason ? ': ' + data.reason : '')
+          if (data && data.targetValue) {
+            setRouterStatus('Works — routes to ' + data.label + ' (' + Math.round((data.confidence || 0) * 100) + '%)' + (data.cleanedPrompt && data.cleanedPrompt !== testText ? ' · cleaned: “' + data.cleanedPrompt + '”' : ''), 'ok')
+          } else if (data && data.suggestedValue) {
+            setRouterStatus('Reachable — “' + data.label + '” is below the confidence threshold.')
+          } else {
+            setRouterStatus('Unavailable' + (data && data.detail ? ': ' + data.detail : data && data.reason ? ': ' + data.reason : ''), 'bad')
+          }
         } catch (e) {
-          status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e))
+          setRouterStatus('Failed: ' + (e && e.message ? e.message : String(e)), 'bad')
         }
       }
 
@@ -990,26 +1279,51 @@
         })
         $('routeChipClear').addEventListener('click', () => { clearRoute(); $('prompt').focus() })
         $('routerSaveBtn').addEventListener('click', async () => {
-          const status = $('routerStatus')
-          status.textContent = 'Saving…'
-          try { await saveRouterConfig(); status.textContent = 'Saved ✓' }
-          catch (e) { status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e)) }
+          setRouterStatus('Saving…')
+          try { await saveRouterConfig(); setRouterStatus('Saved ✓', 'ok') }
+          catch (e) { setRouterStatus('Failed: ' + (e && e.message ? e.message : String(e)), 'bad') }
         })
         $('routerTestBtn').addEventListener('click', () => { void testRouting() })
         $('routerClearKeyBtn').addEventListener('click', async () => {
-          const status = $('routerStatus')
-          status.textContent = 'Clearing…'
-          try { await saveRouterConfig({ apiKey: null }); status.textContent = 'Saved key cleared' }
-          catch (e) { status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e)) }
+          setRouterStatus('Clearing…')
+          try { await saveRouterConfig({ apiKey: null }); setRouterStatus('Saved key cleared', 'ok') }
+          catch (e) { setRouterStatus('Failed: ' + (e && e.message ? e.message : String(e)), 'bad') }
         })
         $('cleanupClearKeyBtn').addEventListener('click', async () => {
-          const status = $('routerStatus')
-          status.textContent = 'Clearing cleanup key…'
-          try { await saveRouterConfig({ cleanupApiKey: null }); status.textContent = 'Cleanup key cleared' }
-          catch (e) { status.textContent = 'Failed: ' + (e && e.message ? e.message : String(e)) }
+          setRouterStatus('Clearing…')
+          try { await saveRouterConfig({ cleanupApiKey: null }); setRouterStatus('Cleanup key cleared', 'ok') }
+          catch (e) { setRouterStatus('Failed: ' + (e && e.message ? e.message : String(e)), 'bad') }
         })
-        $('routerProviderSel').addEventListener('change', () => syncProviderHints(true))
-        $('cleanupProviderSel').addEventListener('change', () => syncProviderHints(true))
+        $('routerProviderSeg').addEventListener('click', (e) => {
+          const btn = e.target.closest('.segOpt')
+          if (!btn) return
+          switchRouterProvider(btn.dataset.value)
+          setRouterStatus('')
+          syncRouterUi(true)
+          renderRouterPill(btn.dataset.value, routerHasKey)
+          refreshRouterSummary()
+        })
+        $('cleanupProviderSeg').addEventListener('click', (e) => {
+          const btn = e.target.closest('.segOpt')
+          if (!btn) return
+          switchCleanupProvider(btn.dataset.value)
+          setRouterStatus('')
+          syncRouterUi(true)
+        })
+        $('cleanupToggle').addEventListener('change', () => {
+          setRouterStatus('')
+          syncRouterUi(false)
+          refreshRouterSummary()
+        })
+        document.querySelectorAll('#classifierDetails input').forEach((el) => {
+          el.addEventListener('input', () => {
+            setRouterStatus('')
+            if (el.id === 'routerModelInput') {
+              renderRouterPill(routerProviderValue(), routerHasKey)
+              refreshRouterSummary()
+            }
+          })
+        })
         $('modeManualBtn').addEventListener('click', () => setRouteMode('manual'))
         $('modeAutoBtn').addEventListener('click', () => setRouteMode('auto'))
         $('dispatchBtn').addEventListener('click', () => { void dispatch() })
