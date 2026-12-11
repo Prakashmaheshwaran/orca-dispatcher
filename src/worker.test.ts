@@ -1,75 +1,76 @@
-// Runs src/worker.ts's activate(orca) with the orca object Orca passes, over a mock host.
-// Catalog reads shell out to the real Orca CLI on this machine; the Jev call is stubbed.
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { readFile } from 'node:fs/promises'
+import { test } from 'node:test'
+import { assert, mockHost, mountWorker } from 'orca/testing'
+import { mockOrcaCli } from './test/cli-fixture'
 import * as main from './worker'
 
-test('reads live catalogs and routes via a stubbed Jev', async () => {
-  const originalFetch = globalThis.fetch
-  const originalProvider = process.env.ORCA_ROUTER_PROVIDER
-  const originalKey = process.env.TYPESAFE_API_KEY
-  ;(globalThis as any).fetch = async (url: string, init?: any) => {
-    const body = JSON.parse(String(init?.body || '{}'))
-    const criteria = (body.questions?.route?.criteria || {}) as Record<string, string>
-    const task = String(body.state || '').split('\nTask: ').pop() || ''
-    const label = task.includes('mr eggbot') ? 'Mr. Eggbot' : task.includes('handshook') ? 'handshook' : 'Pocket Log'
-    const choice = Object.keys(criteria).find((k) => criteria[k].startsWith(label + ' — ')) || Object.keys(criteria)[0]
-    return new Response(
-      JSON.stringify({
-        model: 'jev-1.14.0',
-        answers: { route: { type: 'choice', choice, confidence: 0.93, probabilities: { [choice]: 0.93 } } },
-        usage: { input_tokens: 800, output_tokens: 0 }
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } }
-    )
-  }
-  process.env.TYPESAFE_API_KEY = 'test-key'
-  delete process.env.ORCA_ROUTER_PROVIDER
-  try {
-    const worker = await mountWorker(main, {
-      host: mockHost({ settings: { routerBaseUrl: '', routerMinConfidence: 0.6, cleanupProvider: 'off' } })
-    })
+const demo = { id: 'github:fixture/demo', displayName: 'Demo' }
 
-    const targets: any = await worker.request('targets.get')
-    assert.ok(targets.projects.some((p: any) => p.displayName === 'handshook'))
-    assert.ok(targets.bots.some((b: any) => b.name === 'Mr. Eggbot' && b.avatarCode))
+test('reads fixture catalogs and routes via a stubbed Jev', async (t) => {
+  const bots = [{ id: 'egg-fixture', name: 'Mr. Eggbot' }, { id: 'lunch-fixture', name: 'Pocket Log' }]
+  const agent = { id: 'fixture-agent', name: 'Fixture agent', default: true }
+  mockOrcaCli(t, {
+    'project list': { projects: [demo] },
+    'bot list': { bots },
+    'agent installed': { agents: [agent] },
+    'repo list': { repos: [] }
+  })
 
-    const agents: any = await worker.request('agents.get')
-    assert.ok(agents.agents.some((a: any) => a.id === 'opencode'))
+  const cases = [
+    { text: 'log my lunch please', choice: 'bot:lunch-fixture', cleaned: 'log my lunch please' },
+    { text: 'say hi to mr eggbot', choice: 'bot:egg-fixture', cleaned: 'hi' },
+    { text: 'ask Pocket Log to log my lunch', choice: 'bot:lunch-fixture', cleaned: 'log my lunch' },
+    { text: 'dispatch this task in Demo: update the readme', choice: 'project:' + demo.id, cleaned: 'update the readme' }
+  ]
+  const baseUrl = 'https://router-fixture.invalid'
+  const key = 'fixture-key'
+  const fetch = t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    assert.equal(String(url), baseUrl + '/v1/systemone')
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer ' + key)
+    const { state, questions } = JSON.parse(String(init?.body))
+    const criteria = questions.route.criteria
+    assert.equal(criteria['project:' + demo.id], 'Demo — Demo')
+    assert.equal(criteria['bot:egg-fixture'], 'Mr. Eggbot — Mr. Eggbot')
+    assert.equal(criteria['bot:lunch-fixture'], 'Pocket Log — Pocket Log')
+    assert.ok(criteria.floating)
+    const route = cases.find(({ text }) => state.endsWith('\nTask: ' + text))
+    assert.ok(route)
+    return Response.json({ answers: { route: { choice: route.choice, confidence: 0.93 } } })
+  })
 
-    const routed: any = await worker.request('route.classify', { text: 'log my lunch please' })
-    assert.ok(String(routed.targetValue || '').startsWith('bot:'))
+  const worker = await mountWorker(main, { host: mockHost({}) })
+  t.after(() => worker.deactivate())
+  await worker.request('router.config.set', {
+    provider: 'jev', model: 'fixture-jev', baseUrl, apiKey: key, threshold: 0.6, cleanupProvider: 'off'
+  })
+
+  const targets = await worker.request('targets.get')
+  assert.deepEqual(targets.projects.map(({ id, displayName }) => ({ id, displayName })), [demo])
+  assert.deepEqual(targets.bots.map(({ id, name }) => ({ id, name })), bots)
+  assert.deepEqual((await worker.request('agents.get')).agents, [agent])
+
+  for (const { text, choice, cleaned } of cases) {
+    const routed = await worker.request('route.classify', { text })
+    assert.equal(routed.targetValue, choice, text)
     assert.equal(routed.confidence, 0.93)
-
-    const greeted: any = await worker.request('route.classify', { text: 'say hi to mr eggbot' })
-    assert.equal(greeted.cleanedPrompt, 'hi')
-    const asked: any = await worker.request('route.classify', { text: 'ask Pocket Log to log my lunch' })
-    assert.equal(asked.cleanedPrompt, 'log my lunch')
-    const dispatched: any = await worker.request('route.classify', { text: 'dispatch this task in handshook: fix the login bug' })
-    assert.equal(dispatched.cleanedPrompt, 'fix the login bug')
-
-    process.env.ORCA_ROUTER_PROVIDER = 'off'
-    const off: any = await worker.request('route.classify', { text: 'log my lunch please' })
-    assert.equal(off.targetValue, null)
-    assert.equal(off.reason, 'off')
-    delete process.env.ORCA_ROUTER_PROVIDER
-
-    await assert.rejects(
-      () => worker.request('dispatch.send', { mode: 'bot', botId: 'no-such-bot', prompt: 'hi' }),
-      /unknown bot/
-    )
-    assert.deepEqual(worker.refusals, [])
-    await worker.deactivate()
-  } finally {
-    ;(globalThis as any).fetch = originalFetch
-    if (originalProvider === undefined) delete process.env.ORCA_ROUTER_PROVIDER
-    else process.env.ORCA_ROUTER_PROVIDER = originalProvider
-    if (originalKey === undefined) delete process.env.TYPESAFE_API_KEY
-    else process.env.TYPESAFE_API_KEY = originalKey
+    assert.equal(routed.cleanedPrompt, cleaned)
   }
+
+  await worker.request('router.config.set', { provider: 'off' })
+  const off = await worker.request('route.classify', { text: 'log my lunch please' })
+  assert.equal(off.targetValue, null)
+  assert.equal(off.reason, 'off')
+  assert.equal(fetch.mock.callCount(), cases.length)
+
+  await assert.rejects(
+    () => worker.request('dispatch.send', { mode: 'bot', botId: 'no-such-bot', prompt: 'hi' }),
+    /unknown bot/
+  )
+  assert.deepEqual(worker.refusals, [])
 })
 
-test('chunked attachment upload reassembles the file and dispatch accepts its path', async () => {
+test('chunked attachment upload reassembles the file and dispatch accepts its path', async (t) => {
+  mockOrcaCli(t, { 'bot list': { bots: [] } })
   const worker = await mountWorker(main, { host: mockHost({}) })
   const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')
   const part1 = png.subarray(0, 5).toString('base64')
@@ -233,12 +234,14 @@ test('bot dispatch attaches project context only when the panel opts in', () => 
   assert.match(opted, /log my lunch$/)
 })
 
-test('dispatch rejects an unknown or cross-project existing worktree', async () => {
+test('dispatch rejects an unknown or cross-project existing worktree', async (t) => {
+  const other = { id: 'github:fixture/other', displayName: 'Other' }
+  mockOrcaCli(t, { 'project list': { projects: [demo, other] } })
   const host = mockHost({
     results: {
       'workspace.list': () => ({
         workspaces: [
-          { id: 'wt-other', kind: 'worktree', name: 'other', projectId: 'github:prakashmaheshwaran/voxta', path: '/tmp/other', branch: 'refs/heads/main', hostId: 'local' }
+          { id: 'wt-other', kind: 'worktree', name: 'other', projectId: other.id, path: '/tmp/other', branch: 'refs/heads/main', hostId: 'local' }
         ],
         truncated: false
       })
@@ -246,11 +249,11 @@ test('dispatch rejects an unknown or cross-project existing worktree', async () 
   })
   const worker = await mountWorker(main, { host })
   await assert.rejects(
-    () => worker.request('dispatch.send', { mode: 'worktree', projectId: 'github:prakashmaheshwaran/handshook', worktreeId: 'wt-missing', prompt: 'do a thing' }),
+    () => worker.request('dispatch.send', { mode: 'worktree', projectId: demo.id, worktreeId: 'wt-missing', prompt: 'do a thing' }),
     /unknown worktree/
   )
   await assert.rejects(
-    () => worker.request('dispatch.send', { mode: 'worktree', projectId: 'github:prakashmaheshwaran/handshook', worktreeId: 'wt-other', prompt: 'do a thing' }),
+    () => worker.request('dispatch.send', { mode: 'worktree', projectId: demo.id, worktreeId: 'wt-other', prompt: 'do a thing' }),
     /not in project/
   )
   assert.deepEqual(worker.refusals, [])

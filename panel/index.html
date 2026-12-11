@@ -516,7 +516,7 @@
           const bot = bots.find((b) => b.id === sel.botId)
           return bot ? { type: 'bot', bot } : null
         }
-        const p = projects.find((x) => x.id === sel.projectId) || projects[0]
+        const p = projects.find((x) => x.id === sel.projectId)
         return p ? { type: 'project', project: p } : null
       }
       function targetListAll() {
@@ -676,6 +676,7 @@
           $('summaryLine').textContent = ''
           renderWorktreeRow()
           renderBotContext(null)
+          syncDispatchBtn()
           return
         }
         if (s.type === 'floating') {
@@ -724,7 +725,7 @@
           op.value = ''
           op.textContent = worktreesLoadedAt ? 'No worktrees found in this project' : 'Loading worktrees…'
           select.appendChild(op)
-          existingWorktreeId = ''
+          if (worktreesLoadedAt) existingWorktreeId = ''
         } else {
           if (!list.some((w) => w.id === existingWorktreeId)) existingWorktreeId = list[0].id
           list.forEach((w) => {
@@ -740,7 +741,7 @@
       }
       function renderWorktreeRow() {
         const row = $('worktreeRow')
-        const show = routeMode === 'manual' && sel.mode === 'worktree' && !!sel.projectId
+        const show = routeMode === 'manual' && selectedTarget()?.type === 'project'
         row.style.display = show ? '' : 'none'
         if (!show) return
         $('wtNewBtn').classList.toggle('active', worktreeMode !== 'existing')
@@ -772,7 +773,7 @@
         const q = $('targetFilter').value.trim().toLowerCase()
         const list = $('browseList')
         list.replaceChildren()
-        const curVal = sel.mode === 'bot' ? 'bot:' + sel.botId : sel.mode === 'floating' ? 'floating' : 'project:' + sel.projectId
+        const curVal = currentTargetKey()
         targetListAll()
           .filter((t) => !q || t.label.toLowerCase().includes(q))
           .forEach((t) => {
@@ -1683,12 +1684,16 @@
         } else if (!selectedTarget()) {
           return
         }
+        if (effMode === 'worktree' && !effProjectId) {
+          setError('Choose a project before dispatching to a worktree.')
+          return
+        }
         if (!explicit && !auto && effMode === 'worktree' && worktreeMode === 'existing') {
-          if (!existingWorktreeId) {
+          if (!projectWorktrees().some((w) => w.id === existingWorktreeId)) {
             setError('Pick an existing worktree, or switch back to New worktree.')
             return
           }
-          if (effProjectId === sel.projectId) existingWid = existingWorktreeId
+          existingWid = existingWorktreeId
         }
         // Only a deliberate target choice should teach the classifier.
         if ((!auto || explicit) && lastClassification && lastClassification.text === rawText && lastClassification.value) {
@@ -1749,12 +1754,15 @@
           bots = t.bots || []
           agents = a.agents || []
           jobs = j.jobs || []
+          // Resolve the project before rendering the picker or using it for dispatch.
+          const projectId = (projects.find((p) => p.id === sel.projectId) || projects[0])?.id || ''
+          if (projectId !== sel.projectId) existingWorktreeId = ''
+          sel.projectId = projectId
+          if (!selectedTarget() && projectId) sel.mode = 'worktree'
           if (!agents.some((x) => x.id === agentId)) {
             const d = agents.find((x) => x.default) || agents[0]
             if (d) agentId = d.id
           }
-          const s = selectedTarget()
-          if (!s && projects[0]) sel = { mode: 'worktree', projectId: projects[0].id, botId: sel.botId }
           setError('')
           renderAgents()
           renderTarget()
