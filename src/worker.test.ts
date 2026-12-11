@@ -1,4 +1,6 @@
-import { readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { assert, mockHost, mountWorker } from 'orca/testing'
 import { mockOrcaCli } from './test/cli-fixture'
@@ -8,6 +10,17 @@ const demo = { id: 'github:fixture/demo', displayName: 'Demo' }
 
 test('reads fixture catalogs and routes via a stubbed Jev', async (t) => {
   const bots = [{ id: 'egg-fixture', name: 'Mr. Eggbot' }, { id: 'lunch-fixture', name: 'Pocket Log' }]
+  const home = await mkdtemp(join(tmpdir(), 'dispatcher-catalog-'))
+  const originalHome = process.env.HOME
+  process.env.HOME = home
+  t.after(async () => {
+    if (originalHome === undefined) delete process.env.HOME
+    else process.env.HOME = originalHome
+    await rm(home, { recursive: true, force: true })
+  })
+  const botDir = join(home, '.orca', 'bots', 'egg')
+  await mkdir(botDir, { recursive: true })
+  await writeFile(join(botDir, 'bot.json'), JSON.stringify({ id: bots[0].id, avatar: 'mascot:N1' }))
   const agent = { id: 'fixture-agent', name: 'Fixture agent', default: true }
   mockOrcaCli(t, {
     'project list': { projects: [demo] },
@@ -47,6 +60,7 @@ test('reads fixture catalogs and routes via a stubbed Jev', async (t) => {
   const targets = await worker.request('targets.get')
   assert.deepEqual(targets.projects.map(({ id, displayName }) => ({ id, displayName })), [demo])
   assert.deepEqual(targets.bots.map(({ id, name }) => ({ id, name })), bots)
+  assert.deepEqual(targets.bots.map(({ avatarCode }) => avatarCode), ['N1', null])
   assert.deepEqual((await worker.request('agents.get')).agents, [agent])
 
   for (const { text, choice, cleaned } of cases) {
