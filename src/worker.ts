@@ -8,6 +8,7 @@ import { existsSync } from 'node:fs'
 import { appendFile, lstat, mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import type { HostResult } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { AddressEdit, AgentT, BotT, DispatchInput, DispatchJob, LiveStateT, ModelT, ProjectT, RoutingConfigSummary, WorktreeT } from './protocol'
 import { clearRoutingKey, loadRoutingConfig, routingSummary, saveRoutingConfig, type ModelConfig } from './routing-config'
@@ -655,15 +656,17 @@ async function reportLiveChanges(history: JobHistory, changed: JobSnapshot): Pro
   }
 }
 
-async function setJobLive(history: JobHistory, ev: AnyRec, state: LiveStateT, outcome: string | null): Promise<void> {
-  // Keep the event's original job if a concurrent delete changes the workspace fallback match.
-  const target = jobForStatusEvent(await listJobs(history), ev)
+async function setTerminalLive(history: JobHistory, terminal: string, state: LiveStateT, outcome?: string): Promise<void> {
+  const target = jobsByRecipient(await listJobs(history)).get(terminal)
   if (!target) return
   const changed: StoredJob[] = []
   await saveJobs(history, (jobs) => {
-    const job = jobs.find((row) => row.id === target.id)
-    if (!job || !tracksLiveStatus(job) || (job.liveState === state && job.liveOutcome === outcome)) return jobs
-    const next = { ...job, liveState: state, liveOutcome: outcome }
+    // Keep the event bound to its original job across queued history writes.
+    const job = jobsByRecipient(jobs).get(terminal)
+    if (!job || job.id !== target.id) return jobs
+    const nextOutcome = outcome ?? (job.liveState === state ? job.liveOutcome : null)
+    if (job.liveState === state && job.liveOutcome === nextOutcome) return jobs
+    const next = { ...job, liveState: state, liveOutcome: nextOutcome }
     changed.push(next)
     return jobs.map((row) => row === job ? next : row)
   })
@@ -674,21 +677,21 @@ function tracksLiveStatus(job: StoredJob): boolean {
   return job.status !== 'dispatching' && job.status !== 'failed' && job.status !== 'unknown'
 }
 
-/** The tracked job an agent status event belongs to: terminal/session first, then workspace. */
-function jobForStatusEvent(jobs: JobSnapshot, ev: AnyRec): StoredJob | null {
-  let byWorkspace: StoredJob | null = null
+/** A launch recipient shared by multiple jobs cannot identify one of them. */
+function jobsByRecipient(jobs: JobSnapshot): Map<string, StoredJob | null> {
+  const recipients = new Map<string, StoredJob | null>()
   for (const job of jobs) {
-    if (!tracksLiveStatus(job)) continue
-    const wid = job.worktreeId || ''
-    const handle = job.handle || ''
-    if (handle && ev.terminalId && ev.terminalId === handle) return job
-    if (handle && ev.sessionId && (ev.sessionId === handle || 'orca_session_id:' + ev.sessionId === handle)) return job
-    if (wid && (ev.workspaceListId === wid || ev.workspaceId === wid)) byWorkspace = job
+    // Bot sends have per-message receipts. Activity in their shared chats cannot identify a job.
+    if (!tracksLiveStatus(job) || job.mode === 'bot') continue
+    const terminal = job.surface == null || job.surface === 'terminal' ? terminalHandle(job.handle) : null
+    const chat = job.surface === 'structured' ? structuredLaunchAddress(job.handle) : null
+    const recipient = terminal || chat
+    if (recipient) recipients.set(recipient, recipients.has(recipient) ? null : job)
   }
-  return byWorkspace
+  return recipients
 }
 
-function mapLiveState(state: string | undefined | null): LiveStateT | null {
+function mapLiveState(state: unknown): LiveStateT | null {
   if (state === 'working') return 'working'
   if (state === 'permission' || state === 'blocked') return 'blocked'
   if (state === 'waiting') return 'waiting'
@@ -696,51 +699,74 @@ function mapLiveState(state: string | undefined | null): LiveStateT | null {
   return null
 }
 
-function handleMatches(handle: string, row: AnyRec): boolean {
-  if (!handle) return false
-  if (row?.terminalId && row.terminalId === handle) return true
-  if (row?.sessionId && (row.sessionId === handle || 'orca_session_id:' + row.sessionId === handle)) return true
-  if (row?.handle && row.handle === handle) return true
-  return false
+type AgentCatalog = HostResult<'agents.list'>['agents']
+
+async function listTerminalAgents(orca: OrcaWorkerApi, workspaceId: string | null): Promise<AgentCatalog> {
+  try {
+    const reply = await orca.host.call('agents.list', workspaceId ? { workspaceId } : undefined)
+    return Array.isArray(reply?.agents) ? reply.agents : []
+  } catch {
+    return []
+  }
 }
 
-/** Mirrors Orca's workspace/agent status onto tracked jobs; throttled, and never fatal. */
+async function readChatState(address: string, floating: boolean): Promise<LiveStateT | null> {
+  // Read the Orca session directly. The SDK catalog reports provider resume IDs, and
+  // the CLI's workspace-based listing need not include floating chats.
+  const reply = await runOrca(['agent', 'show', address, '--json'], { timeoutMs: 4000, cleanEnv: floating })
+  const session = resultFrom(reply)
+  if (!receivedReceipt(reply) || session?.kind !== 'chat' || sessionAddress(session.orcaSessionId) !== address) return null
+  const place = Array.isArray(session.places) && session.places.length === 1 ? session.places[0] : null
+  if (place?.kind !== 'chat' || sessionAddress(place.orcaSessionId) !== address) return null
+  return mapLiveState(place.state)
+}
+
+/** Refreshes tracked recipients from Orca without interpreting aggregate workspace status. */
 async function reconcileLiveStatus(history: JobHistory, force = false): Promise<void> {
   const { orca } = history
   const now = Date.now()
   if (!force && now - history.lastReconcileAt < 5000) return
   history.lastReconcileAt = now
-  const jobs = await listJobs(history)
-  const tracked = new Set(jobs.filter(tracksLiveStatus))
-  if (!tracked.size) return
-  let workspaces: AnyRec[] = []
-  if (orca.host.has('workspace.list')) {
-    try {
-      const res: AnyRec = await orca.host.call('workspace.list', { includeStatus: true })
-      workspaces = Array.isArray(res?.workspaces) ? res.workspaces : []
-    } catch {}
+  const recipients = [...jobsByRecipient(await listJobs(history))]
+  const terminalCatalogs = new Map<string | null, Promise<AgentCatalog>>()
+  // Before host API 1.10, the catalog can only describe the focused workspace.
+  const scopedCatalog = orca.api.major > 1 || orca.api.minor >= 10
+  const hasAgentCatalog = orca.host.has('agents.list')
+  const states = new Map<StoredJob, LiveStateT>()
+  // A history can contain 100 jobs. Bound concurrent CLI/host reads and share workspace queries.
+  const batchSize = 8
+  for (let i = 0; i < recipients.length; i += batchSize) {
+    await Promise.all(recipients.slice(i, i + batchSize).map(async ([recipient, job]) => {
+      if (!job) return
+      let state: LiveStateT | null = null
+      if (recipient.startsWith(SESSION_ADDRESS_PREFIX)) {
+        state = await readChatState(recipient, job.mode === 'floating').catch(() => null)
+      } else if (hasAgentCatalog) {
+        const workspaceId = scopedCatalog ? job.worktreeId || null : null
+        let catalog = terminalCatalogs.get(workspaceId)
+        if (!catalog) {
+          catalog = listTerminalAgents(orca, workspaceId)
+          terminalCatalogs.set(workspaceId, catalog)
+        }
+        const matches = (await catalog).filter((row) => row?.terminalId === recipient)
+        if (matches.length === 1) state = mapLiveState(matches[0].state)
+      }
+      if (state) states.set(job, state)
+    }))
+    if (history.lastReconcileAt !== now) return
   }
-  let agents: AnyRec[] = []
-  if (orca.host.has('agents.list')) {
-    try {
-      const res: AnyRec = await orca.host.call('agents.list')
-      agents = Array.isArray(res?.agents) ? res.agents : []
-    } catch {}
-  }
-  if (!workspaces.length && !agents.length) return
+  if (!states.size) return
 
   const changed: StoredJob[] = []
   await saveJobs(history, (current) => {
     if (history.lastReconcileAt !== now) return current
+    const tracked = new Set(jobsByRecipient(current).values())
     const next = current.map((job) => {
       // A host read can outlast a deletion, launch receipt, or newer live event.
       if (!tracked.has(job)) return job
-      const handle = job.handle || ''
-      const agent = handle ? agents.find((row) => handleMatches(handle, row)) : undefined
-      const workspace = job.worktreeId ? workspaces.find((row) => row?.id === job.worktreeId) : undefined
-      const state = mapLiveState(agent?.state) ?? mapLiveState(workspace?.status?.state)
+      const state = states.get(job)
       if (!state || state === job.liveState) return job
-      const updated = { ...job, liveState: state }
+      const updated = { ...job, liveState: state, liveOutcome: null }
       changed.push(updated)
       return updated
     })
@@ -1794,13 +1820,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return 'Previous dispatch target'
   })
 
-  // Live status for dispatched jobs, straight from Orca's agent events.
+  // The SDK event identifies a terminal pane. Its sessionId is for agent.resume.
   orca.events.on('agent.status.changed', async (payload) => {
     try {
+      const terminal = terminalHandle(payload?.terminalId)
       const state = mapLiveState(payload?.mainAgent?.state || payload?.state)
-      if (!state) return
-      const outcome = payload?.mainAgent?.outcome ?? null
-      await setJobLive(history, payload as AnyRec, state, outcome)
+      if (!terminal || !state) return
+      await setTerminalLive(history, terminal, state, payload.mainAgent?.outcome)
     } catch (e: any) {
       orca.log('agent.status.changed: ' + String(e?.message || e))
     }

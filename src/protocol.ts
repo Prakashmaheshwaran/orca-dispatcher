@@ -65,7 +65,7 @@ export type DispatchJob = {
   surface?: string | null
   /** Saved attachment file names handed to the agent. */
   attachments?: string[]
-  /** Live status mirrored from Orca's agent events / workspace status. */
+  /** Live status reported for the job's own terminal or Orca chat session. */
   liveState?: LiveStateT | null
   /** The agent's own outcome when it finished (success, failure, …). */
   liveOutcome?: string | null

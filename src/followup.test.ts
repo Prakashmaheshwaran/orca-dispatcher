@@ -50,11 +50,12 @@ function chatCli(sessions: string[]) {
     if (args[0] === 'agent' && args[1] === 'list') {
       return ok({ agents: sessions.map((orcaSessionId) => ({ kind: 'chat', orcaSessionId })) })
     }
-    if (args[0] === 'agent' && args[1] === 'send') {
+    if (args[0] === 'agent' && (args[1] === 'show' || args[1] === 'send')) {
       const orcaSessionId = args[2]?.replace(/^orca_session_id:/, '')
-      return sessions.includes(orcaSessionId)
-        ? ok({ status: 'accepted', receipt: { orcaSessionId, requestId: 'fixture-request' } })
-        : refused('The original chat is unavailable')
+      if (!sessions.includes(orcaSessionId)) return refused('The original chat is unavailable')
+      return args[1] === 'show'
+        ? ok({ kind: 'chat', orcaSessionId, places: [] })
+        : ok({ status: 'accepted', receipt: { orcaSessionId, requestId: 'fixture-request' } })
     }
     if (args[0] === 'orchestration' && args[1] === 'send') return ok({ messageId: 'msg_fixture' })
     return refused('Unexpected fixture command')
@@ -96,7 +97,10 @@ test('a missing project chat never sends to another chat in the same worktree', 
   const { worker, calls } = await cliFixture(t, { jobs }, chatCli([sessionB]))
 
   await assert.rejects(() => worker.request('job.followup', { id: 'job-1', text }), /original chat is unavailable/)
-  assert.deepEqual(calls, [['agent', 'send', addressA, '--text=' + text, '--json']])
+  assert.deepEqual(calls, [
+    ['agent', 'show', addressA, '--json'],
+    ['agent', 'send', addressA, '--text=' + text, '--json']
+  ])
 })
 
 test('a shared workspace cannot supply a missing or unproven recipient', async (t) => {
@@ -119,7 +123,10 @@ test('a saved launch tab ID still sends to the exact project chat', async (t) =>
   const { worker, calls } = await cliFixture(t, { jobs }, chatCli([sessionB, sessionA]))
 
   assert.deepEqual(await worker.request('job.followup', { id: 'job-1', text }), { ok: true, via: 'chat session' })
-  assert.deepEqual(calls, [['agent', 'send', addressA, '--text=' + text, '--json']])
+  assert.deepEqual(calls, [
+    ['agent', 'show', addressA, '--json'],
+    ['agent', 'send', addressA, '--text=' + text, '--json']
+  ])
 })
 
 test('a recorded terminal gets the handoff even when the message starts with a flag', async (t) => {
